@@ -56,6 +56,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(USBCDCACMState, USB_CDC_ACM)
 
 struct USBCDCACMState {
     USBDevice dev;
+    bool fomab;
     USBEndpoint *intr;
     USBEndpoint *intr_secondary;
     USBEndpoint *bulk_in;
@@ -312,6 +313,140 @@ static const USBDesc cdc_acm_desc = {
     },
     .full = &cdc_acm_device,
     .high = &cdc_acm_device,
+    .str = cdc_acm_strings,
+};
+
+static const uint8_t fomab_header[] = { 5, 0x24, 0x00, 0x10, 0x01 };
+static const uint8_t fomab_call_3[] = { 5, 0x24, 0x01, 0x00, 4 };
+static const uint8_t fomab_acm[] = { 4, 0x24, 0x02, 0x02 };
+static const uint8_t fomab_union_3[] = { 5, 0x24, 0x06, 3, 4 };
+static const uint8_t fomab_3gpp_1[] = { 5, 0x44, 0x11, 1, 1 };
+static const uint8_t fomab_call_5[] = { 5, 0x24, 0x01, 0x00, 6 };
+static const uint8_t fomab_union_5[] = { 5, 0x24, 0x06, 5, 6 };
+static const uint8_t fomab_3gpp_2[] = { 5, 0x44, 0x11, 1, 2 };
+
+static const USBDescIface fomab_ifaces[] = {
+    cdc_acm_ifaces[0],
+    cdc_acm_ifaces[1],
+    cdc_acm_ifaces[2],
+    {
+        .bInterfaceNumber = 3,
+        .bNumEndpoints = 1,
+        .bInterfaceClass = USB_CLASS_COMM,
+        .bInterfaceSubClass = 0x88,
+        .bInterfaceProtocol = 1,
+        .ndesc = 5,
+        .descs = (USBDescOther[]) {
+            { .length = sizeof(fomab_header), .data = fomab_header },
+            { .length = sizeof(fomab_call_3), .data = fomab_call_3 },
+            { .length = sizeof(fomab_acm), .data = fomab_acm },
+            { .length = sizeof(fomab_union_3), .data = fomab_union_3 },
+            { .length = sizeof(fomab_3gpp_1), .data = fomab_3gpp_1 },
+        },
+        .eps = (USBDescEndpoint[]) {
+            {
+                .bEndpointAddress = USB_DIR_IN | CDC_ACM_EP_INTERRUPT,
+                .bmAttributes = USB_ENDPOINT_XFER_INT,
+                .wMaxPacketSize = CDC_ACM_EP_INTERRUPT_SIZE,
+                .bInterval = 5,
+            },
+        },
+    },
+    {
+        .bInterfaceNumber = 4,
+        .bNumEndpoints = 2,
+        .bInterfaceClass = 0x0a,
+        .bInterfaceSubClass = 0x88,
+        .eps = (USBDescEndpoint[]) {
+            {
+                .bEndpointAddress = USB_DIR_IN | CDC_ACM_EP_BULK_IN,
+                .bmAttributes = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize = 512,
+            },
+            {
+                .bEndpointAddress = USB_DIR_OUT | CDC_ACM_EP_BULK_OUT,
+                .bmAttributes = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize = 512,
+            },
+        },
+    },
+    {
+        .bInterfaceNumber = 5,
+        .bNumEndpoints = 1,
+        .bInterfaceClass = USB_CLASS_COMM,
+        .bInterfaceSubClass = 0x88,
+        .bInterfaceProtocol = 1,
+        .ndesc = 5,
+        .descs = (USBDescOther[]) {
+            { .length = sizeof(fomab_header), .data = fomab_header },
+            { .length = sizeof(fomab_call_5), .data = fomab_call_5 },
+            { .length = sizeof(fomab_acm), .data = fomab_acm },
+            { .length = sizeof(fomab_union_5), .data = fomab_union_5 },
+            { .length = sizeof(fomab_3gpp_2), .data = fomab_3gpp_2 },
+        },
+        .eps = (USBDescEndpoint[]) {
+            {
+                .bEndpointAddress =
+                    USB_DIR_IN | CDC_ACM_EP_INTERRUPT_SECONDARY,
+                .bmAttributes = USB_ENDPOINT_XFER_INT,
+                .wMaxPacketSize = CDC_ACM_EP_INTERRUPT_SIZE,
+                .bInterval = 5,
+            },
+        },
+    },
+    {
+        .bInterfaceNumber = 6,
+        .bNumEndpoints = 2,
+        .bInterfaceClass = 0x0a,
+        .bInterfaceSubClass = 0,
+        .eps = (USBDescEndpoint[]) {
+            {
+                .bEndpointAddress =
+                    USB_DIR_IN | CDC_ACM_EP_SECONDARY_BULK_IN,
+                .bmAttributes = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize = 512,
+            },
+            {
+                .bEndpointAddress =
+                    USB_DIR_OUT | CDC_ACM_EP_SECONDARY_BULK_OUT,
+                .bmAttributes = USB_ENDPOINT_XFER_BULK,
+                .wMaxPacketSize = 512,
+            },
+        },
+    },
+};
+
+static const USBDescDevice fomab_device = {
+    .bcdUSB = 0x0200,
+    .bDeviceClass = USB_CLASS_VENDOR_SPEC,
+    .bDeviceSubClass = USB_CLASS_VENDOR_SPEC,
+    .bDeviceProtocol = USB_CLASS_VENDOR_SPEC,
+    .bMaxPacketSize0 = 64,
+    .bNumConfigurations = 1,
+    .confs = (USBDescConfig[]){
+        {
+            .bNumInterfaces = ARRAY_SIZE(fomab_ifaces),
+            .bConfigurationValue = 1,
+            .iConfiguration = STR_CONFIGURATION,
+            .bmAttributes = USB_CFG_ATT_ONE,
+            .bMaxPower = 0,
+            .nif = ARRAY_SIZE(fomab_ifaces),
+            .ifs = fomab_ifaces,
+        },
+    },
+};
+
+static const USBDesc fomab_desc = {
+    .id = {
+        .idVendor = 0x1199,
+        .idProduct = 0x68ab,
+        .bcdDevice = 0x0006,
+        .iManufacturer = STR_MANUFACTURER,
+        .iProduct = STR_PRODUCT,
+        .iSerialNumber = 0,
+    },
+    .full = &fomab_device,
+    .high = &fomab_device,
     .str = cdc_acm_strings,
 };
 
@@ -944,6 +1079,7 @@ static void cdc_acm_handle_control(USBDevice *dev, USBPacket *p, int request,
     USBCDCACMState *s = USB_CDC_ACM(dev);
     size_t data_len = 0;
     int ret;
+    int control_index = s->fomab ? 5 : 4;
 
     ret = usb_desc_handle_control(dev, p, request, value, index, length, data);
     if (ret >= 0) {
@@ -954,7 +1090,7 @@ static void cdc_acm_handle_control(USBDevice *dev, USBPacket *p, int request,
 
     switch (request) {
     case ClassInterfaceOutRequest | CDC_ACM_SET_LINE_CODING:
-        if ((index != 3 && index != 4) || length != 7) {
+        if ((index != 3 && index != control_index) || length != 7) {
             goto stall;
         }
         s->baud = ldl_le_p(data);
@@ -967,7 +1103,7 @@ static void cdc_acm_handle_control(USBDevice *dev, USBPacket *p, int request,
                                       s->data_bits);
         return;
     case ClassInterfaceRequest | CDC_ACM_GET_LINE_CODING:
-        if ((index != 3 && index != 4) || length < 7) {
+        if ((index != 3 && index != control_index) || length < 7) {
             goto stall;
         }
         stl_le_p(data, s->baud);
@@ -980,7 +1116,7 @@ static void cdc_acm_handle_control(USBDevice *dev, USBPacket *p, int request,
                                       s->data_bits);
         return;
     case ClassInterfaceOutRequest | CDC_ACM_SET_CONTROL_LINE:
-        if (index != 3 && index != 4) {
+        if (index != 3 && index != control_index) {
             goto stall;
         }
         if (s->data_mode && !(value & 1)) {
@@ -1130,6 +1266,9 @@ static void cdc_acm_realize(USBDevice *dev, Error **errp)
     USBCDCACMState *s = USB_CDC_ACM(dev);
 
     (void)errp;
+    if (s->fomab) {
+        dev->usb_desc = &fomab_desc;
+    }
     usb_desc_init(dev);
     s->intr = usb_ep_get(dev, USB_TOKEN_IN, CDC_ACM_EP_INTERRUPT);
     s->intr_secondary =
@@ -1175,6 +1314,7 @@ static const VMStateDescription vmstate_usb_cdc_acm = {
 static const Property cdc_acm_properties[] = {
     DEFINE_PROP_CHR("chardev", USBCDCACMState, chr),
     DEFINE_NIC_PROPERTIES(USBCDCACMState, conf),
+    DEFINE_PROP_BOOL("fomab", USBCDCACMState, fomab, false),
 };
 
 static void cdc_acm_class_init(ObjectClass *klass, const void *data)

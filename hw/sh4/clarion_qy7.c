@@ -1161,6 +1161,7 @@ static void qy7_init(MachineState *machine)
             DeviceState *tcu = qdev_new("usb-cdc-acm");
 
             qdev_set_id(tcu, g_strdup("qy7-tcu"), &error_fatal);
+            qdev_prop_set_bit(tcu, "fomab", true);
             usb_realize_and_unref(USB_DEVICE(tcu),
                                   &SYSBUS_OHCI(ohci)->ohci.bus,
                                   &error_fatal);
