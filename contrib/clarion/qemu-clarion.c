@@ -282,6 +282,8 @@ static int run_supervised(char **args)
         if (WIFEXITED(status)) {
             int exit_code = WEXITSTATUS(status);
 
+            fprintf(stderr, "qemu-clarion: child %ld exited with code %d\n",
+                    (long)child, exit_code);
             if (exit_code == CLARION_POWER_CYCLE_EXIT_CODE) {
                 fprintf(stderr, "qemu-clarion: power cycle; restarting QEMU\n");
                 continue;
@@ -289,6 +291,8 @@ static int run_supervised(char **args)
             return exit_code;
         }
         if (WIFSIGNALED(status)) {
+            fprintf(stderr, "qemu-clarion: child %ld terminated by signal %d\n",
+                    (long)child, WTERMSIG(status));
             return 128 + WTERMSIG(status);
         }
         return 1;

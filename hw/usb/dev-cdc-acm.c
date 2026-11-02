@@ -1031,11 +1031,11 @@ static void cdc_acm_modem_command(USBCDCACMState *s)
                 "(\"holdincom\",(0,1)),(\"roam\",(0,1)),"
                 "(\"callsetup\",(0-3)),(\"call\",(0,1)),"
                 "(\"service\",(0,1)),(\"signal\",(0-5)),"
-                "(\"battchg\",(0-5))\r\nOK\r\n";
+                "(\"battchg\",(0-5))\r\n\r\nOK\r\n";
     } else if (s->fomab && !strcmp(command, "AT+CIND?")) {
-        reply = "\r\n+CIND: 0,0,0,0,0,0,1,5,5\r\nOK\r\n";
+        reply = "\r\n+CIND: 0,0,0,0,0,0,1,5,5\r\n\r\nOK\r\n";
     } else if (s->fomab && !strcmp(command, "AT+CREG?")) {
-        reply = "\r\n+CREG: 0,1\r\nOK\r\n";
+        reply = "\r\n+CREG: 0,1\r\n\r\nOK\r\n";
     } else if (s->fomab &&
                (!strcmp(command, "ATE0") ||
                 !strcmp(command, "AT+CLIP=1") ||
@@ -1045,25 +1045,25 @@ static void cdc_acm_modem_command(USBCDCACMState *s)
                 g_str_has_prefix(command, "AT+XNAD_DCM_PARAMS_EV_SVC=") ||
                 g_str_has_prefix(command, "AT+XNAD_NAVI_INFO_SENT=") ||
                 !strcmp(command,
-                        "AT+XNAD_Driver_Information_Send_Permission") ||
+                        "AT+XNAD_DRIVER_INFORMATION_SEND_PERMISSION") ||
                 !strcmp(command, "AT+XNAD_DCM_RESET"))) {
         reply = "\r\nOK\r\n";
     } else if (s->fomab && !strcmp(command, "ATI0")) {
-        reply = "\r\nNTT DoCoMo\r\nOK\r\n";
+        reply = "\r\nNTT DoCoMo\r\n\r\nOK\r\n";
     } else if (s->fomab &&
                !strcmp(command, "AT+XNAD_DCM_PARAMS_DCM_ID?")) {
-        reply = "\r\n+XNAD_DCM_Params_DCM_ID:TEST-DCM\r\nOK\r\n";
+        reply = "\r\n+XNAD_DCM_Params_DCM_ID:TEST-DCM\r\n\r\nOK\r\n";
     } else if (s->fomab &&
                !strcmp(command, "AT+XNAD_DCM_PARAMS_VIN?")) {
-        reply = "\r\n+XNAD_DCM_Params_VIN:TESTVIN00000000000\r\nOK\r\n";
+        reply = "\r\n+XNAD_DCM_Params_VIN:TESTVIN00000000000\r\n\r\nOK\r\n";
     } else if (s->fomab &&
                !strcmp(command, "AT+XNAD_DCM_PARAMS_DCM_VER?")) {
-        reply = "\r\n+XNAD_DCM_Params_DCM_VER:TEST\r\nOK\r\n";
+        reply = "\r\n+XNAD_DCM_Params_DCM_VER:TEST\r\n\r\nOK\r\n";
     } else if (s->fomab && !strcmp(command, "AT+XNAD_DICCIDSER?")) {
-        reply = "\r\n+XNAD_DICCIDSER:00000000000000000000\r\nOK\r\n";
+        reply = "\r\n+XNAD_DICCIDSER:00000000000000000000\r\n\r\nOK\r\n";
     } else if (s->fomab &&
                !strcmp(command, "AT+XNAD_DCM_PARAMS_EV_SVC?")) {
-        reply = "\r\n+XNAD_DCM_Params_EV_SVC:0,0,0\r\nOK\r\n";
+        reply = "\r\n+XNAD_DCM_Params_EV_SVC:0,0,0\r\n\r\nOK\r\n";
     } else if (!strcmp(command, "AT") || !strcmp(command, "ATE0&C1&D2") ||
                !strcmp(command, "ATX4") || !strcmp(command, "ATS7=60") ||
                !strcmp(command, "AT+CMER?") ||
