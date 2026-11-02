@@ -1086,9 +1086,7 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
         if (ret >= 0) {
             trace_usb_ohci_td_underrun();
             if (ret > 0) {
-                if (ret == len) {
-                    td.cbp = 0;
-                } else if ((td.cbp & 0xfff) + ret > 0xfff) {
+                if ((td.cbp & 0xfff) + ret > 0xfff) {
                     td.cbp = (td.be & ~0xfff) + ((td.cbp + ret) & 0xfff);
                 } else {
                     td.cbp += ret;

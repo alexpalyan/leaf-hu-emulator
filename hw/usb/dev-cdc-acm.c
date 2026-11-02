@@ -40,12 +40,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(USBCDCACMState, USB_CDC_ACM)
 #define CDC_ACM_EP_INTERRUPT_SECONDARY 6
 #define CDC_ACM_EP_INTERRUPT_SIZE 64
 #define CDC_ACM_NOTIFICATION_SIZE 10
-#define CDC_ACM_FOMAB_ACK_SIZE 8
-#define CDC_ACM_FOMAB_ACK_QUEUE_SIZE 8
+#define CDC_ACM_FOMAB_NOTIFICATION_SIZE 8
+#define CDC_ACM_FOMAB_NOTIFICATION_QUEUE_SIZE 8
+#define CDC_ACM_FOMAB_RESPONSE_SIZE 8192
+#define CDC_ACM_SEND_ENCAPSULATED_COMMAND 0x00
+#define CDC_ACM_GET_ENCAPSULATED_RESPONSE 0x01
 #define CDC_ACM_FOMAB_CLEAR_LINK 0x63
 #define CDC_ACM_FOMAB_SET_LINK 0x62
 #define CDC_ACM_FOMAB_ACTIVATE_MODE 0x60
 #define CDC_ACM_FOMAB_REQUEST_ACK 0x31
+#define CDC_ACM_CDC_RESPONSE_AVAILABLE 0x01
 #define CDC_ACM_PPP_FRAME_SIZE 2048
 #define CDC_ACM_PPP_IP 0x0021
 #define CDC_ACM_PPP_LCP 0xc021
@@ -82,10 +86,15 @@ struct USBCDCACMState {
     uint16_t serial_state;
     bool serial_state_pending;
     bool fomab_serial_state_pending[2];
-    uint8_t fomab_ack_queue[2][CDC_ACM_FOMAB_ACK_QUEUE_SIZE]
-                             [CDC_ACM_FOMAB_ACK_SIZE];
-    uint8_t fomab_ack_head[2];
-    uint8_t fomab_ack_count[2];
+    uint8_t fomab_notification_queue[2]
+        [CDC_ACM_FOMAB_NOTIFICATION_QUEUE_SIZE]
+        [CDC_ACM_FOMAB_NOTIFICATION_SIZE];
+    uint8_t fomab_notification_head[2];
+    uint8_t fomab_notification_count[2];
+    uint8_t fomab_response_buf[2][CDC_ACM_FOMAB_RESPONSE_SIZE];
+    uint32_t fomab_response_head[2];
+    uint32_t fomab_response_count[2];
+    int fomab_control_slot;
     bool data_mode;
     bool lcp_peer_acked;
     bool lcp_our_acked;
@@ -519,27 +528,67 @@ static bool cdc_acm_fomab_mode_valid(uint16_t mode)
     return mode == 1 || mode == 2 || mode == 0x60;
 }
 
-static bool cdc_acm_fomab_queue_ack(USBCDCACMState *s, int slot,
-                                    uint16_t interface)
+static bool cdc_acm_fomab_queue_notification(USBCDCACMState *s, int slot,
+                                             uint8_t code, uint16_t interface)
 {
     uint8_t tail;
     uint8_t *notification;
 
-    if (s->fomab_ack_count[slot] >= CDC_ACM_FOMAB_ACK_QUEUE_SIZE) {
+    if (s->fomab_notification_count[slot] >=
+        CDC_ACM_FOMAB_NOTIFICATION_QUEUE_SIZE) {
         return false;
     }
 
-    tail = (s->fomab_ack_head[slot] + s->fomab_ack_count[slot]) %
-           CDC_ACM_FOMAB_ACK_QUEUE_SIZE;
-    notification = s->fomab_ack_queue[slot][tail];
+    tail = (s->fomab_notification_head[slot] +
+            s->fomab_notification_count[slot]) %
+           CDC_ACM_FOMAB_NOTIFICATION_QUEUE_SIZE;
+    notification = s->fomab_notification_queue[slot][tail];
     notification[0] = 0xa1;
-    notification[1] = CDC_ACM_FOMAB_REQUEST_ACK;
-    stw_le_p(notification + 2, 1);
+    notification[1] = code;
+    stw_le_p(notification + 2,
+             code == CDC_ACM_FOMAB_REQUEST_ACK ? 1 : 0);
     stw_le_p(notification + 4, interface);
     stw_le_p(notification + 6, 0);
-    s->fomab_ack_count[slot]++;
+    s->fomab_notification_count[slot]++;
     usb_wakeup(slot == 0 ? s->intr : s->intr_secondary, 0);
     return true;
+}
+
+static void cdc_acm_fomab_queue_response(USBCDCACMState *s, int slot,
+                                         const uint8_t *data, size_t len)
+{
+    uint32_t tail = (s->fomab_response_head[slot] +
+                     s->fomab_response_count[slot]) %
+                    CDC_ACM_FOMAB_RESPONSE_SIZE;
+    size_t first;
+
+    len = MIN(len, CDC_ACM_FOMAB_RESPONSE_SIZE -
+                   s->fomab_response_count[slot]);
+    first = MIN(len, CDC_ACM_FOMAB_RESPONSE_SIZE - tail);
+    memcpy(s->fomab_response_buf[slot] + tail, data, first);
+    if (len > first) {
+        memcpy(s->fomab_response_buf[slot], data + first, len - first);
+    }
+    s->fomab_response_count[slot] += len;
+}
+
+static void cdc_acm_queue_rx(USBCDCACMState *s, const uint8_t *data,
+                             size_t len);
+
+static void cdc_acm_queue_modem_response(USBCDCACMState *s,
+                                          const uint8_t *data, size_t len)
+{
+    if (s->fomab && s->fomab_control_slot >= 0) {
+        int slot = s->fomab_control_slot;
+        int interface = slot == 0 ? 5 : 6;
+
+        cdc_acm_fomab_queue_response(s, slot, data, len);
+        cdc_acm_fomab_queue_notification(s, slot,
+                                         CDC_ACM_CDC_RESPONSE_AVAILABLE,
+                                         interface);
+    } else {
+        cdc_acm_queue_rx(s, data, len);
+    }
 }
 
 static void cdc_acm_set_serial_state(USBCDCACMState *s, uint16_t state)
@@ -1007,7 +1056,7 @@ static void cdc_acm_modem_command(USBCDCACMState *s)
         s->data_mode = false;
         cdc_acm_set_serial_state(s, 0);
     }
-    cdc_acm_queue_rx(s, (const uint8_t *)reply, strlen(reply));
+    cdc_acm_queue_modem_response(s, (const uint8_t *)reply, strlen(reply));
     if (s->data_mode) {
         cdc_acm_ppp_lcp_request(s);
     }
@@ -1122,8 +1171,13 @@ static void cdc_acm_reset(USBDevice *dev)
     s->serial_state_pending = false;
     memset(s->fomab_serial_state_pending, 0,
            sizeof(s->fomab_serial_state_pending));
-    memset(s->fomab_ack_head, 0, sizeof(s->fomab_ack_head));
-    memset(s->fomab_ack_count, 0, sizeof(s->fomab_ack_count));
+    memset(s->fomab_notification_head, 0,
+           sizeof(s->fomab_notification_head));
+    memset(s->fomab_notification_count, 0,
+           sizeof(s->fomab_notification_count));
+    memset(s->fomab_response_head, 0, sizeof(s->fomab_response_head));
+    memset(s->fomab_response_count, 0, sizeof(s->fomab_response_count));
+    s->fomab_control_slot = -1;
     s->data_mode = false;
     s->lcp_peer_acked = false;
     s->lcp_our_acked = false;
@@ -1153,6 +1207,42 @@ static void cdc_acm_handle_control(USBDevice *dev, USBPacket *p, int request,
     bool valid_control_index = s->fomab ? (index == 5 || index == 6) :
                                           (index == 3 || index == 4);
 
+    if (s->fomab && valid_control_index &&
+        request == (ClassInterfaceOutRequest |
+                    CDC_ACM_SEND_ENCAPSULATED_COMMAND)) {
+        int slot = cdc_acm_fomab_slot(index);
+
+        s->fomab_control_slot = slot;
+        cdc_acm_trace_control(p, request, value, index, length, data, length);
+        cdc_acm_builtin_write(s, data, length);
+        s->fomab_control_slot = -1;
+        return;
+    }
+
+    if (s->fomab && valid_control_index &&
+        request == (ClassInterfaceRequest |
+                    CDC_ACM_GET_ENCAPSULATED_RESPONSE)) {
+        int slot = cdc_acm_fomab_slot(index);
+        size_t len = MIN((uint32_t)length, s->fomab_response_count[slot]);
+
+        for (size_t i = 0; i < len; i++) {
+            data[i] = s->fomab_response_buf[slot]
+                [(s->fomab_response_head[slot] + i) %
+                 CDC_ACM_FOMAB_RESPONSE_SIZE];
+        }
+        s->fomab_response_head[slot] =
+            (s->fomab_response_head[slot] + len) %
+            CDC_ACM_FOMAB_RESPONSE_SIZE;
+        s->fomab_response_count[slot] -= len;
+        if (s->fomab_response_count[slot]) {
+            cdc_acm_fomab_queue_notification(
+                s, slot, CDC_ACM_CDC_RESPONSE_AVAILABLE, index);
+        }
+        p->actual_length = len;
+        cdc_acm_trace_control(p, request, value, index, length, data, len);
+        return;
+    }
+
     ret = usb_desc_handle_control(dev, p, request, value, index, length, data);
     if (ret >= 0) {
         data_len = (request >> 8) & USB_DIR_IN ? p->actual_length : length;
@@ -1179,7 +1269,9 @@ static void cdc_acm_handle_control(USBDevice *dev, USBPacket *p, int request,
             valid = valid && length == 0 &&
                     cdc_acm_fomab_mode_valid(value);
         }
-        if (!valid || !cdc_acm_fomab_queue_ack(s, slot, index)) {
+        if (!valid ||
+            !cdc_acm_fomab_queue_notification(
+                s, slot, CDC_ACM_FOMAB_REQUEST_ACK, index)) {
             goto stall;
         }
         cdc_acm_trace_control(p, request, value, index, length, data,
@@ -1309,18 +1401,19 @@ static void cdc_acm_handle_data(USBDevice *dev, USBPacket *p)
         };
         int slot = ep == CDC_ACM_EP_INTERRUPT ? 0 : 1;
 
-        if (s->fomab && s->fomab_ack_count[slot]) {
-            uint8_t *ack =
-                s->fomab_ack_queue[slot][s->fomab_ack_head[slot]];
+        if (s->fomab && s->fomab_notification_count[slot]) {
+            uint8_t *notification = s->fomab_notification_queue[slot]
+                [s->fomab_notification_head[slot]];
 
-            usb_packet_copy(p, ack, CDC_ACM_FOMAB_ACK_SIZE);
-            p->actual_length = CDC_ACM_FOMAB_ACK_SIZE;
-            s->fomab_ack_head[slot] =
-                (s->fomab_ack_head[slot] + 1) %
-                CDC_ACM_FOMAB_ACK_QUEUE_SIZE;
-            s->fomab_ack_count[slot]--;
-            cdc_acm_trace_bytes("interrupt", "in", ep, ack,
-                                CDC_ACM_FOMAB_ACK_SIZE);
+            usb_packet_copy(p, notification,
+                            CDC_ACM_FOMAB_NOTIFICATION_SIZE);
+            p->actual_length = CDC_ACM_FOMAB_NOTIFICATION_SIZE;
+            s->fomab_notification_head[slot] =
+                (s->fomab_notification_head[slot] + 1) %
+                CDC_ACM_FOMAB_NOTIFICATION_QUEUE_SIZE;
+            s->fomab_notification_count[slot]--;
+            cdc_acm_trace_bytes("interrupt", "in", ep, notification,
+                                CDC_ACM_FOMAB_NOTIFICATION_SIZE);
             return;
         }
         if (s->fomab) {
