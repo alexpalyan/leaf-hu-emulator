@@ -331,10 +331,10 @@ static const uint8_t fomab_header[] = { 5, 0x24, 0x00, 0x10, 0x01 };
 static const uint8_t fomab_acm[] = { 4, 0x24, 0x02, 0x02 };
 static const uint8_t fomab_call_5[] = { 5, 0x24, 0x01, 0x00, 7 };
 static const uint8_t fomab_union_5[] = { 5, 0x24, 0x06, 5, 7 };
-static const uint8_t fomab_3gpp_5[] = { 5, 0x44, 0x11, 1, 2 };
+static const uint8_t fomab_3gpp_5[] = { 5, 0x44, 0x11, 1, 1 };
 static const uint8_t fomab_call_6[] = { 5, 0x24, 0x01, 0x00, 8 };
 static const uint8_t fomab_union_6[] = { 5, 0x24, 0x06, 6, 8 };
-static const uint8_t fomab_3gpp_6[] = { 5, 0x44, 0x11, 1, 1 };
+static const uint8_t fomab_3gpp_6[] = { 5, 0x44, 0x11, 1, 2 };
 
 static const USBDescIface fomab_ifaces[] = {
     cdc_acm_ifaces[0],
