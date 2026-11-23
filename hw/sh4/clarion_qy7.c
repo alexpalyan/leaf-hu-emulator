@@ -912,6 +912,7 @@ static void qy7_init(MachineState *machine)
     ClarionScif *scif1;
     ClarionScif *scif3;
     ClarionScif *scif7;
+    ClarionScif *hscif;
     QY7DispSink *disp_sink;
     DeviceState *du;
     DeviceState *g2d;
@@ -1139,8 +1140,15 @@ static void qy7_init(MachineState *machine)
         scif7->ublox_tx = clarion_qy7_gps_rx_byte;
         clarion_qy7_gps_set_sink(qmachine->gps, qy7_gps_sink, scif7);
     }
-    /* HSCIF: the same polling routine, SCFSR at VA 0x00e40010 (area 7). */
-    qy7_scif_with_alias(sysmem, QY7_HSCIF_BASE, "qy7.hscif", 8, NULL);
+    /*
+     * HSCIF Index 8 receives through HPB-DMAC channel 20. The guest programs
+     * DSAR with SCFRDR (0xFFE48014); its completion IRQ is the HPB channel
+     * interrupt, so the HSCIF itself has no RX IRQ input.
+     */
+    hscif = qy7_scif_with_alias(sysmem, QY7_HSCIF_BASE, "qy7.hscif", 8, NULL);
+    hscif->dmac = dmac;
+    hscif->dma_feed = clarion_hpbdma_feed;
+    hscif->dma_eod = clarion_hpbdma_eod;
     clarion_usbphy_init(sysmem, QY7_USBPHY_BASE, 2, "qy7.usbphy");
     {
         DeviceState *ohci = qdev_new(TYPE_SYSBUS_OHCI);
