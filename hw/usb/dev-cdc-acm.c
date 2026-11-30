@@ -1010,11 +1010,76 @@ static void cdc_acm_ppp_byte(USBCDCACMState *s, uint8_t byte)
     }
 }
 
+static bool cdc_acm_hayes_parse(const char *command, bool *reset,
+                                unsigned int *sreg_queries)
+{
+    const char *cursor;
+
+    *reset = false;
+    *sreg_queries = 0;
+    if (!g_str_has_prefix(command, "AT")) {
+        return false;
+    }
+
+    cursor = command + 2;
+    while (*cursor) {
+        char ch = *cursor++;
+
+        if (strchr("EVQXLMZO", (guchar)ch)) {
+            if (g_ascii_isdigit(*cursor)) {
+                cursor++;
+            }
+            if (ch == 'Z') {
+                *reset = true;
+            }
+        } else if (ch == '&') {
+            ch = *cursor++;
+            if (!ch || !strchr("FCDKW", (guchar)ch)) {
+                return false;
+            }
+            if (g_ascii_isdigit(*cursor)) {
+                cursor++;
+            }
+            if (ch == 'F') {
+                *reset = true;
+            }
+        } else if (ch == 'S') {
+            if (!g_ascii_isdigit(*cursor)) {
+                return false;
+            }
+            while (g_ascii_isdigit(*cursor)) {
+                cursor++;
+            }
+            if (*cursor == '?') {
+                cursor++;
+                (*sreg_queries)++;
+                continue;
+            }
+            if (*cursor++ != '=') {
+                return false;
+            }
+            if (!g_ascii_isdigit(*cursor)) {
+                return false;
+            }
+            while (g_ascii_isdigit(*cursor)) {
+                cursor++;
+            }
+        } else {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static void cdc_acm_modem_command(USBCDCACMState *s)
 {
     /* FOMAB-only values below are test placeholders, not vehicle data. */
     char command[sizeof(s->at_buf) + 1];
+    char hayes_reply[sizeof(s->at_buf) * 2 + 16];
     const char *reply = "\r\nERROR\r\n";
+    bool reset = false;
+    unsigned int sreg_queries = 0;
     size_t i;
 
     memcpy(command, s->at_buf, s->at_len);
@@ -1103,6 +1168,20 @@ static void cdc_acm_modem_command(USBCDCACMState *s)
         reply = "\r\nOK\r\n";
         s->data_mode = false;
         cdc_acm_set_serial_state(s, 0);
+    } else if (cdc_acm_hayes_parse(command, &reset, &sreg_queries)) {
+        size_t reply_len = 0;
+
+        for (i = 0; i < sreg_queries; i++) {
+            reply_len += g_strlcpy(hayes_reply + reply_len, "\r\n000",
+                                   sizeof(hayes_reply) - reply_len);
+        }
+        g_strlcpy(hayes_reply + reply_len, "\r\nOK\r\n",
+                  sizeof(hayes_reply) - reply_len);
+        reply = hayes_reply;
+        if (reset) {
+            s->data_mode = false;
+            cdc_acm_set_serial_state(s, 0);
+        }
     }
     cdc_acm_queue_modem_response(s, (const uint8_t *)reply, strlen(reply));
     if (s->data_mode) {
