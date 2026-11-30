@@ -119,6 +119,7 @@ typedef struct QY7MachineState {
     bool micom_on;
     bool bcm_on;
     bool tcu_on;
+    char *tcu_netdev;
     bool micom_generic_reply;
     uint8_t micom_generic_reply_subcode;
     bool micom_audio_off;
@@ -175,6 +176,8 @@ static void qy7_gps_position_update(QY7MachineState *s)
 
 static bool qy7_get_tcu(Object *obj, Error **errp);
 static void qy7_set_tcu(Object *obj, bool value, Error **errp);
+static char *qy7_tcu_netdev_get(Object *obj, Error **errp);
+static void qy7_tcu_netdev_set(Object *obj, const char *value, Error **errp);
 
 static void qy7_uart_tx(void *opaque, uint8_t byte)
 {
@@ -248,6 +251,7 @@ static void qy7_machine_instance_init(Object *obj)
     s->micom_on = true;
     s->bcm_on = true;
     s->tcu_on = true;
+    s->tcu_netdev = g_strdup("");
     s->micom_generic_reply = false;
     s->micom_generic_reply_subcode = 0;
     s->micom_audio_off = true;
@@ -264,6 +268,10 @@ static void qy7_machine_instance_init(Object *obj)
     object_property_add_bool(obj, "tcu", qy7_get_tcu, qy7_set_tcu);
     object_property_set_description(obj, "tcu",
         "Attach the QY7 USB modem (default on)");
+    object_property_add_str(obj, "tcu-netdev", qy7_tcu_netdev_get,
+                            qy7_tcu_netdev_set);
+    object_property_set_description(obj, "tcu-netdev",
+        "Network backend for the built-in TCU modem (default: none)");
     /*
      * DU dot clock. 33333333 Hz is an assumed reference clock, not a
      * measured board value. Zero disables frame ticks.
@@ -309,6 +317,21 @@ static void qy7_machine_instance_init(Object *obj)
 static bool qy7_get_paired_card(Object *obj, Error **errp)
 {
     return ((QY7MachineState *)obj)->paired_card;
+}
+
+static char *qy7_tcu_netdev_get(Object *obj, Error **errp)
+{
+    (void)errp;
+    return g_strdup(((QY7MachineState *)obj)->tcu_netdev);
+}
+
+static void qy7_tcu_netdev_set(Object *obj, const char *value, Error **errp)
+{
+    QY7MachineState *s = (QY7MachineState *)obj;
+
+    (void)errp;
+    g_free(s->tcu_netdev);
+    s->tcu_netdev = g_strdup(value);
 }
 
 static bool qy7_get_tcu(Object *obj, Error **errp)
@@ -1170,6 +1193,10 @@ static void qy7_init(MachineState *machine)
 
             qdev_set_id(tcu, g_strdup("qy7-tcu"), &error_fatal);
             qdev_prop_set_bit(tcu, "fomab", true);
+            if (qmachine->tcu_netdev && qmachine->tcu_netdev[0]) {
+                object_property_set_str(OBJECT(tcu), "netdev",
+                                        qmachine->tcu_netdev, &error_fatal);
+            }
             usb_realize_and_unref(USB_DEVICE(tcu),
                                   &SYSBUS_OHCI(ohci)->ohci.bus,
                                   &error_fatal);

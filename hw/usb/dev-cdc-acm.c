@@ -1075,21 +1075,26 @@ static void cdc_acm_modem_command(USBCDCACMState *s)
         reply = "\r\nTCU Gen2 Kai CX.6_RC01\r\nOK\r\n";
     } else if (g_str_has_prefix(command, "ATD*99***") &&
                command[s->at_len - 1] == '#') {
-        reply = "\r\nCONNECT\r\n";
-        s->data_mode = true;
-        s->lcp_peer_acked = false;
-        s->lcp_our_acked = false;
-        s->ipcp_peer_acked = false;
-        s->ipcp_our_acked = false;
-        s->ipcp_request_sent = false;
-        s->ipcp_address_requested = true;
-        s->ipcp_id = 0;
-        s->ipcp_address = CDC_ACM_PPP_GATEWAY_IP;
-        s->peer_pfc = false;
-        s->peer_acfc = false;
-        s->pending_ip_len = 0;
-        s->ppp_frame_len = 0;
-        cdc_acm_set_serial_state(s, CDC_ACM_RX_CARRIER | CDC_ACM_TX_CARRIER);
+        if (s->nic) {
+            reply = "\r\nCONNECT\r\n";
+            s->data_mode = true;
+            s->lcp_peer_acked = false;
+            s->lcp_our_acked = false;
+            s->ipcp_peer_acked = false;
+            s->ipcp_our_acked = false;
+            s->ipcp_request_sent = false;
+            s->ipcp_address_requested = true;
+            s->ipcp_id = 0;
+            s->ipcp_address = CDC_ACM_PPP_GATEWAY_IP;
+            s->peer_pfc = false;
+            s->peer_acfc = false;
+            s->pending_ip_len = 0;
+            s->ppp_frame_len = 0;
+            cdc_acm_set_serial_state(s,
+                                     CDC_ACM_RX_CARRIER | CDC_ACM_TX_CARRIER);
+        } else {
+            reply = "\r\nNO CARRIER\r\n";
+        }
     } else if (!strcmp(command, "ATH")) {
         reply = "\r\nOK\r\n";
         s->data_mode = false;
@@ -1407,7 +1412,7 @@ static void cdc_acm_handle_data(USBDevice *dev, USBPacket *p)
         cdc_acm_trace_bytes("bulk", "out", ep, buf, len);
         if (qemu_chr_fe_backend_connected(&s->chr)) {
             qemu_chr_fe_write_all(&s->chr, buf, len);
-        } else if (s->nic) {
+        } else {
             cdc_acm_builtin_write(s, buf, len);
         }
         return;
