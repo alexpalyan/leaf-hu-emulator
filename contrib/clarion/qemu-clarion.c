@@ -50,7 +50,7 @@ static void usage(const char *program)
             "[--dbgprint FILE] NOR [SD] "
             "[QEMU arguments...]\n"
             "       %s --identify NOR\n"
-            "QY8 TCU modem and user networking are enabled by default; "
+            "QY7 and QY8 TCU modem and user networking are enabled by default; "
             "disable networking with --no-network.\n"
             "An explicit -netdev suppresses the default user network; "
             "connect it with -machine tcu-netdev=ID.\n",
@@ -553,7 +553,9 @@ int main(int argc, char **argv)
         args[arg_count++] = (char *)"-name";
         args[arg_count++] = g_steal_pointer(&name);
     }
-    if (!no_network && !strcmp(board->machine, "clarion-qy8") &&
+    if (!no_network &&
+        (!strcmp(board->machine, "clarion-qy7") ||
+         !strcmp(board->machine, "clarion-qy8")) &&
         !has_argument(argc - first_arg, argv + first_arg, "-netdev")) {
         args[arg_count++] = (char *)"-netdev";
         args[arg_count++] = (char *)"user,id=tcu";
