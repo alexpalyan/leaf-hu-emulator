@@ -1064,6 +1064,10 @@ static void cdc_acm_modem_command(USBCDCACMState *s)
     } else if (s->fomab &&
                !strcmp(command, "AT+XNAD_DCM_PARAMS_EV_SVC?")) {
         reply = "\r\n+XNAD_DCM_Params_EV_SVC:0,0,0\r\n\r\nOK\r\n";
+    } else if (!strcmp(command, "ATZ")) {
+        reply = "\r\nOK\r\n";
+        s->data_mode = false;
+        cdc_acm_set_serial_state(s, 0);
     } else if (!strcmp(command, "AT") || !strcmp(command, "ATE0&C1&D2") ||
                !strcmp(command, "ATX4") || !strcmp(command, "ATS7=60") ||
                !strcmp(command, "AT+CMER?") ||
