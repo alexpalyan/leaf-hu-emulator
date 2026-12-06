@@ -51,6 +51,8 @@
 #include "hw/misc/clarion_dispmicom.h"
 #include "hw/misc/clarion_ublox.h"
 #include "hw/misc/clarion_motion_sensors.h"
+#include "hw/misc/clarion_scpu.h"
+#include "hw/misc/clarion_qy8_car.h"
 #include "hw/dma/clarion_hpbdma.h"
 #include "hw/dma/clarion_lbdma.h"
 #include "hw/sd/sd.h"
@@ -260,8 +262,9 @@ static int qy8_scif_chr_index(int scif)
  * Vehicle inputs in the same word, from GPIO.dll's register reader (QY8202NA
  * @0xEF6F31E0, QY8652NB @0xEF6C3204):
  * IOCTL_GPIO_ACCESS_* -> ldrh [base] >> bit.
- * GPIO.dll polls them and signals EVT_GPIO_* on a change. All active low.
- * ST_PWR is IGN (bit 7) and ST_BOOT is NAVI_ON (bit 10) in the same table.
+ * GPIO.dll polls them and signals EVT_GPIO_* on a change. PKB, ILL and RV are
+ * active low. ST_PWR is IGN (bit 7), active high, and ST_BOOT is NAVI_ON
+ * (bit 10) in the same table.
  */
 #define BCTL_ST_PKB         0x0020      /* bit 5: 0 = parking brake on */
 #define BCTL_ST_ILL         0x0200      /* bit 9: ILL_MR, 0 = lights on */
@@ -366,9 +369,13 @@ static int qy8_scif_chr_index(int scif)
  * reported via LOG_UNIMP as qy8.hscif0. There is no evidence for inventing
  * semantics. If needed later, this is the place to investigate.
  *
+ * Receive goes through HPB-DMAC, as on the SCIF ports: RIE stays off and
+ * the driver arms channel 16 on HSRDR (hpb_chan_module[] in clarion_hpbdma.c).
+ * The FIFO is handed to that channel at the trigger level or when the line
+ * goes idle, and the idle timer closes the DMA set so short frames complete.
+ *
  * Deliberate omissions:
- *  - DMA channel: HPB-DMAC serves SCIF4 (the micom link); there is no evidence
- *    that this port enables DMA, and a slave ID must not be invented;
+ *  - transmit DMA: the guest writes SCFTDR itself, so nothing is modeled;
  *  - transmitter interrupt: as in the SCIF model, only the receiver raises
  *    the line, and only with RIE enabled;
  *  - nonzero reset values: all register storage starts at 0. Unmapped
@@ -423,6 +430,8 @@ typedef struct Qy8Hscif {
     qemu_irq irq;
     QEMUTimer *tx;              /* drain transmit FIFO */
     QEMUTimer *idle;            /* line idle -> DR, as in SCIF */
+    DeviceState *dmac;
+    DeviceState *scpu;          /* built-in sub CPU, when no chardev is given */
     uint16_t scsmr, scscr, scfcr, scsptr, scdl, sccks, hssrr;
     uint16_t hsrtrgr, hsttrgr, sclsr;
     uint8_t scbrr;
@@ -486,13 +495,43 @@ static void qy8_hscif_tx_expire(void *opaque)
     }
 }
 
+/* Hand the RX FIFO to the armed DMA channel; bytes it refuses stay queued. */
+static void qy8_hscif_rx_pump(Qy8Hscif *h)
+{
+    unsigned taken = 0;
+
+    if (h->dmac && (qy8_hscif_rdf(h) || h->dr)) {
+        while (taken < h->rx_len &&
+               clarion_hpbdma_feed(h->dmac, QY8_HSCIF_BASE + HSCIF_SCFRDR,
+                                   h->rx[taken])) {
+            taken++;
+        }
+    }
+    if (taken) {
+        memmove(h->rx, h->rx + taken, h->rx_len - taken);
+        h->rx_len -= taken;
+        if (!h->rx_len) {
+            h->dr = false;
+        }
+    }
+    qy8_hscif_update_irq(h);
+}
+
 static void qy8_hscif_idle_expire(void *opaque)
 {
     Qy8Hscif *h = opaque;
 
     if (h->rx_len) {
         h->dr = true;
-        qy8_hscif_update_irq(h);
+        qy8_hscif_rx_pump(h);
+    }
+    if (h->dmac) {
+        clarion_hpbdma_eod(h->dmac, QY8_HSCIF_BASE + HSCIF_SCFRDR);
+    }
+    if (h->rx_len) {
+        /* channel not armed yet: try again */
+        timer_mod(h->idle, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                           QY8_SCIF_IDLE_NS);
     }
 }
 
@@ -580,7 +619,11 @@ static void qy8_hscif_write(void *opaque, hwaddr addr, uint64_t val,
          * Output is synchronous, as in the SCIF model; only the occupancy
          * counter remains in the FIFO and determines TEND/TDFE.
          */
-        qemu_chr_fe_write_all(&h->chr, &ch, 1);
+        if (h->scpu) {
+            clarion_scpu_rx_byte(h->scpu, ch);
+        } else {
+            qemu_chr_fe_write_all(&h->chr, &ch, 1);
+        }
         break;
     case HSCIF_SCFCR:
         h->scfcr = val;
@@ -655,9 +698,19 @@ static void qy8_hscif_receive(void *opaque, const uint8_t *buf, int size)
         h->rx[h->rx_len++] = buf[i];
     }
     h->dr = false;
-    qy8_hscif_update_irq(h);
+    qy8_hscif_rx_pump(h);
     timer_mod(h->idle, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                        QY8_SCIF_IDLE_NS);
+}
+
+/* Bytes from the built-in sub CPU; what does not fit is offered again. */
+static int qy8_hscif_scpu_tx(void *opaque, const uint8_t *buf, int len)
+{
+    len = MIN(len, qy8_hscif_can_receive(opaque));
+    if (len > 0) {
+        qy8_hscif_receive(opaque, buf, len);
+    }
+    return len;
 }
 
 /*
@@ -1813,6 +1866,8 @@ struct Qy8MachineState {
     bool i2c_empty_on;          /* opt-in: I2C0..I2C2 with empty buses */
     char *board;                /* property value: "auto", "g214" or "g218" */
     const Qy8BoardProperties *board_properties; /* resolved in qy8_init() */
+    bool car_on;                /* built-in vehicle sub CPU on HSCIF0 */
+    DeviceState *car;
     bool reverse;               /* RV input, machine property */
     bool ignition;              /* IGN input, machine property */
     bool gpio_port10;           /* GPIO.dll input, BCTL DIPSW bit 10 */
@@ -2015,7 +2070,7 @@ static void qy8_bctl_set_inputs(Qy8MachineState *s)
     uint16_t *st = &s->bctl.reg[BCTL_STATUS >> 1];
 
     *st = (*st & ~(BCTL_ST_PKB | BCTL_ST_RV | BCTL_ST_PWR)) | BCTL_ST_ILL;
-    if (!s->ignition) {
+    if (s->ignition) {
         *st |= BCTL_ST_PWR;
     }
     if (!s->reverse) {
@@ -2028,13 +2083,42 @@ static bool qy8_ignition_get(Object *obj, Error **errp)
     return QY8_MACHINE(obj)->ignition;
 }
 
-/* GPIO.dll polls the active-low BCTL IGN bit. */
+/* BCTL bit 7 high is IGN ON: both QY8 firmwares log IGN ON with it set. */
 static void qy8_ignition_set(Object *obj, bool value, Error **errp)
 {
     Qy8MachineState *s = QY8_MACHINE(obj);
 
     s->ignition = value;
     qy8_bctl_set_inputs(s);
+}
+
+static bool qy8_car_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->car_on;
+}
+
+static void qy8_car_set(Object *obj, bool value, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "car can only be set at startup");
+        return;
+    }
+    QY8_MACHINE(obj)->car_on = value;
+}
+
+/* The car model moved one of the inputs the head unit reads off the board. */
+static void qy8_car_inputs(void *opaque, bool ignition, bool reverse,
+                           unsigned speed_kmh)
+{
+    Qy8MachineState *s = opaque;
+
+    s->ignition = ignition;
+    s->reverse = reverse;
+    qy8_bctl_set_inputs(s);
+    s->speed_kmh = speed_kmh;
+    if (s->motion_sensors) {
+        clarion_motion_sensors_set_speed(s->motion_sensors, speed_kmh);
+    }
 }
 
 static bool qy8_gpio_port10_get(Object *obj, Error **errp)
@@ -2078,7 +2162,6 @@ static void qy8_tcu_set(Object *obj, bool value, Error **errp)
     s->tcu_on = value;
     s->tcu_auto_reply = value;
     s->tcu_state_reply = value ? 1 : -1;
-    s->ignition = value;
     s->gpio_port10 = value;
 }
 
@@ -2555,6 +2638,7 @@ static void qy8_init(MachineState *machine)
     s->hscif0.idle = timer_new_ns(QEMU_CLOCK_VIRTUAL, qy8_hscif_idle_expire,
                                   &s->hscif0);
     s->hscif0.irq = qdev_get_gpio_in(s->gic, QY8_HSCIF_SPI);
+    s->hscif0.dmac = s->dmac;
     memory_region_init_io(&s->hscif0.mr, NULL, &qy8_hscif_ops, &s->hscif0,
                           "qy8.hscif0", QY8_HSCIF_SIZE);
     memory_region_add_subregion_overlap(sysmem, QY8_HSCIF_BASE,
@@ -2565,6 +2649,22 @@ static void qy8_init(MachineState *machine)
         qemu_chr_fe_set_handlers(&s->hscif0.chr, qy8_hscif_can_receive,
                                  qy8_hscif_receive, NULL, NULL,
                                  &s->hscif0, NULL, true);
+        if (s->car_on) {
+            warn_report("clarion-qy8: car=on ignored, HSCIF0 has a chardev");
+        }
+    }
+    /* the car model always exists for its properties; it idles unattached */
+    qdev_realize(s->car, NULL, &error_fatal);
+    if (s->car_on && !serial_hd(QY8_NUM_SCIF)) {
+        /* The sub CPU and the car behind it take the place of the chardev. */
+        DeviceState *scpu = qdev_new(TYPE_CLARION_SCPU);
+
+        qdev_prop_set_bit(scpu, "wait-ack", true);
+        clarion_scpu_set_tx(scpu, qy8_hscif_scpu_tx, &s->hscif0);
+        object_property_add_child(OBJECT(s), "car-scpu", OBJECT(scpu));
+        qdev_realize_and_unref(scpu, NULL, &error_fatal);
+        s->hscif0.scpu = scpu;
+        clarion_qy8_car_attach(s->car, scpu, qy8_car_inputs, s);
     }
 
     /* --- TMU --- */
@@ -3317,9 +3417,16 @@ static void qy8_g2d_log_set(Object *obj, const char *value, Error **errp)
     s->g2d_log = g_strdup(value);
 }
 
+/* car-<name> on the machine is <name> on the car model */
+static const char *const qy8_car_props[] = {
+    "soc", "range", "ready", "gear", "speed", "power", "odo", "plugged",
+    "charging", "mode",
+};
+
 static void qy8_machine_instance_init(Object *obj)
 {
     Qy8MachineState *s = QY8_MACHINE(obj);
+    unsigned i;
 
     s->render = g_strdup("cpu");
     s->render_lib = g_strdup("");
@@ -3414,6 +3521,20 @@ static void qy8_machine_instance_init(Object *obj)
                              qy8_ignition_set);
     object_property_set_description(obj, "ignition",
         "ignition input (IGN), on by default with the built-in TCU");
+
+    object_property_add_bool(obj, "car", qy8_car_get, qy8_car_set);
+    object_property_set_description(obj, "car",
+        "built-in vehicle sub CPU on HSCIF0 (V-CAN: charge, range, gear, "
+        "speed, power), off by default; a chardev on HSCIF0 takes its place");
+    s->car = qdev_new(TYPE_CLARION_QY8_CAR);
+    object_property_add_child(obj, "car-model", OBJECT(s->car));
+    object_unref(OBJECT(s->car));
+    for (i = 0; i < ARRAY_SIZE(qy8_car_props); i++) {
+        g_autofree char *name = g_strdup_printf("car-%s", qy8_car_props[i]);
+
+        object_property_add_alias(obj, name, OBJECT(s->car),
+                                  qy8_car_props[i]);
+    }
 
     object_property_add_bool(obj, "gpio-port10", qy8_gpio_port10_get,
                              qy8_gpio_port10_set);
