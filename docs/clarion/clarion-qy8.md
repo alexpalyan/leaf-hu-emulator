@@ -597,6 +597,24 @@ QY8_SGX_KICKS=2 build-release/qemu-clarion --read-only --headless NOR
 build-release/qemu-clarion --read-only --headless NOR -d guest_errors
 ```
 
+## QY8 reset and watchdog
+
+The QY8 reset block at `0xffcc0000` models the watchdog registers used by
+`nk.exe`: WTCNT at `+0x00`, WTCSR at `+0x04`, RSTWDT at `+0x08`, and RSTCR
+at `+0x0c`. Keyed writes use `0x5a` for WTCNT, `0xa5` for WTCSR, `0x55` for
+RSTWDT, and `0xa55a` in the upper half of RSTCR. The kernel's normal path
+clears the WTCSR overflow flag and writes `0xa55a0001` to RSTCR; live
+QY8652NB traces show that it then feeds the watchdog with zero WTCNT writes.
+The updater instead programs a nonzero timeout, enables WTCSR, and waits for
+the watchdog reset.
+
+The firmware does not identify the meaning of RSTCR bit 0. The model treats
+it as inhibiting the normal watchdog reset, and treats a subsequent nonzero
+WTCNT configuration as an explicit request to arm the reset path for the
+updater. This interpretation is inferred from the normal and updater code
+paths. Other reset-block offsets observed during startup (`+0x80` and
+`+0x88`) remain unmodeled.
+
 ## Motion sensors
 
 QY7 and QY8 share the `clarion-motion-sensors` sysbus device in

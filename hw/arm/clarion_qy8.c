@@ -1477,6 +1477,8 @@ typedef struct Qy8Rst {
     uint32_t wtcnt;
     uint32_t wdt_period;
     uint32_t rst_wdt;
+    uint32_t rstcr;
+    bool wdt_reset_inhibited;
 } Qy8Rst;
 
 #define QY8_NUM_MSTP 6
@@ -1520,17 +1522,33 @@ static const MemoryRegionOps qy8_mstp_ops = {
 };
 
 /*
- * QY8652NB nk.exe @0x88015D34 enables the watchdog at 0xFFCC0004 and
- * spins at 0x88015D40. The board launcher handles the resulting overflow
- * as a fresh process and preserves read-only session overlays.
+ * QY8652NB nk.exe sets RSTCR bit 0 at 0x88022EE0 after clearing the WTCSR
+ * overflow flag at 0x88022EC0. The usual kernel path later feeds WTCNT with
+ * zero. The updater path at 0x88015D20 instead configures a nonzero timeout,
+ * enables WTCSR at 0x88015D3C, and spins at 0x88015D40.
+ *
+ * INFERENCE: RSTCR bit 0 selects the normal no-reset watchdog mode; a later
+ * nonzero WTCNT configuration is the guest's explicit request to arm a
+ * reset timeout (as in the updater). The firmware confirms the accesses and
+ * ordering, but does not name the bit.
  */
 #define QY8_RST_BASE 0xFFCC0000
 
 static void qy8_rst_expire(void *opaque)
 {
-    (void)opaque;
+    Qy8Rst *s = opaque;
+
+    if (s->wdt_reset_inhibited) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "qy8.rst: watchdog overflow at virtual %" PRId64
+                      " ms; reset inhibited by RSTCR\n",
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+        return;
+    }
     qemu_log_mask(LOG_GUEST_ERROR,
-                  "qy8.rst: watchdog overflow; power cycling QEMU\n");
+                  "qy8.rst: watchdog overflow at virtual %" PRId64
+                  " ms; power cycling QEMU\n",
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
     qemu_system_shutdown_request_with_code(
         SHUTDOWN_CAUSE_GUEST_SHUTDOWN,
         CLARION_POWER_CYCLE_EXIT_CODE);
@@ -1539,19 +1557,28 @@ static void qy8_rst_expire(void *opaque)
 static uint64_t qy8_rst_read(void *opaque, hwaddr addr, unsigned size)
 {
     Qy8Rst *s = opaque;
+    uint32_t value;
 
     (void)size;
 
     switch (addr) {
     case 0:
-        return s->wtcnt;
+        value = s->wtcnt;
+        break;
     case 4:
-        return s->wtcsr;
+        value = s->wtcsr;
+        break;
     case 8:
-        return s->rst_wdt;
+        value = s->rst_wdt;
+        break;
+    case 12:
+        value = s->rstcr;
+        break;
     default:
-        return 0;
+        value = 0;
+        break;
     }
+    return value;
 }
 
 static void qy8_rst_reload(Qy8Rst *s)
@@ -1578,11 +1605,14 @@ static void qy8_rst_write(void *opaque, hwaddr addr, uint64_t val,
     if (size != 4) {
         return;
     }
-
     if (addr == 0 && (val >> 24) == 0x5A) {
         s->wtcnt = val & 0x00FFFFFF;
         if (s->wtcnt > s->wdt_period) {
             s->wdt_period = s->wtcnt;
+        }
+        /* A nonzero reload arms the one-shot reset path used by the updater. */
+        if (s->wtcnt != 0) {
+            s->wdt_reset_inhibited = false;
         }
         if (s->wtcsr & 0x80) {
             qy8_rst_reload(s);
@@ -1610,6 +1640,9 @@ static void qy8_rst_write(void *opaque, hwaddr addr, uint64_t val,
         if (s->wtcsr & 0x80) {
             qy8_rst_reload(s);
         }
+    } else if (addr == 12 && (val >> 16) == 0xA55A) {
+        s->rstcr = val & 0xFFFF;
+        s->wdt_reset_inhibited = (s->rstcr & 1) != 0;
     } else {
         qemu_log_mask(LOG_UNIMP,
                       "qy8.rst: unmodeled write offset=0x%"
