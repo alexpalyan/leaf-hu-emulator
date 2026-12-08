@@ -44,6 +44,8 @@
 #include "system/address-spaces.h"
 #include "system/reset.h"
 #include "system/system.h"
+#include "hw/core/loader.h"
+#include "qemu/bswap.h"
 
 #define QY7_FLASH_SIZE (8 * MiB)
 #define QY7_RAM_BASE 0x08000000
@@ -816,6 +818,7 @@ static void qy7_set_micom_antitheft_release(Object *obj, bool value,
 
 typedef struct QY7ResetData {
     SuperHCPU *cpu;
+    uint32_t entry;
 } QY7ResetData;
 
 static void qy7_reset(void *opaque)
@@ -823,7 +826,105 @@ static void qy7_reset(void *opaque)
     QY7ResetData *reset = opaque;
 
     cpu_reset(CPU(reset->cpu));
-    reset->cpu->env.pc = 0xa0000000;
+    reset->cpu->env.pc = reset->entry;
+}
+
+/*
+ * Built-in loader for a NOR image that holds no boot loaders.
+ *
+ * A unit's NOR starts with the IPL; the later stages copy the kernel image
+ * (NK1, a Windows CE ROM image at NOR 0x40000) to RAM and enter nk.exe. An
+ * image assembled without the boot loaders (only PROD and NK1, e.g. one
+ * built from firmware defaults so that it carries no data of a real unit)
+ * has erased flash at offset 0. For such an image the machine does the copy
+ * itself: the CE ROM header gives the load address and nk.exe's entry point.
+ */
+#define QY7_NK1_NOR_OFF 0x40000
+#define QY7_CE_ROMHDR_LEN 0x54
+#define QY7_CE_TOCENTRY_LEN 0x20
+
+static bool qy7_nor_has_ipl(BlockBackend *blk)
+{
+    uint8_t head[16];
+
+    if (blk_pread(blk, 0, sizeof(head), head, 0) < 0) {
+        return true;
+    }
+    for (int i = 0; i < sizeof(head); i++) {
+        if (head[i] != 0xff) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint32_t qy7_builtin_load_nk1(BlockBackend *blk)
+{
+    uint8_t hdr[0x4c], rh[QY7_CE_ROMHDR_LEN];
+    uint32_t ptoc, roff, physfirst, physlast, nummods, len, phys, entry = 0;
+    g_autofree uint8_t *buf = NULL;
+
+    if (blk_pread(blk, QY7_NK1_NOR_OFF, sizeof(hdr), hdr, 0) < 0 ||
+        memcmp(hdr + 0x40, "ECEC", 4)) {
+        error_report("clarion-qy7: the flash image has neither boot loaders "
+                     "nor a kernel image at 0x%x", QY7_NK1_NOR_OFF);
+        exit(1);
+    }
+    ptoc = ldl_le_p(hdr + 0x44);
+    roff = ldl_le_p(hdr + 0x48);
+    if (roff > QY7_FLASH_SIZE - QY7_NK1_NOR_OFF - sizeof(rh) ||
+        blk_pread(blk, QY7_NK1_NOR_OFF + roff, sizeof(rh), rh, 0) < 0) {
+        error_report("clarion-qy7: bad kernel image header in flash");
+        exit(1);
+    }
+    physfirst = ldl_le_p(rh + 0x08);
+    physlast = ldl_le_p(rh + 0x0c);
+    nummods = ldl_le_p(rh + 0x10);
+    len = physlast - physfirst;
+    phys = physfirst & 0x1fffffff;
+    if (physfirst != ptoc - roff || physlast <= physfirst ||
+        len > QY7_FLASH_SIZE - QY7_NK1_NOR_OFF ||
+        phys < QY7_RAM_BASE || phys + (uint64_t)len > QY7_RAM_BASE +
+        QY7_RAM_SIZE) {
+        error_report("clarion-qy7: inconsistent kernel image header in flash");
+        exit(1);
+    }
+    buf = g_malloc(len);
+    if (blk_pread(blk, QY7_NK1_NOR_OFF, len, buf, 0) < 0) {
+        error_report("clarion-qy7: cannot read the kernel image from flash");
+        exit(1);
+    }
+    for (uint32_t i = 0; i < nummods; i++) {
+        uint64_t te = (uint64_t)roff + QY7_CE_ROMHDR_LEN +
+                      (uint64_t)i * QY7_CE_TOCENTRY_LEN;
+        uint32_t nva, e32va;
+
+        if (te + QY7_CE_TOCENTRY_LEN > len) {
+            break;
+        }
+        nva = ldl_le_p(buf + te + 0x10);
+        e32va = ldl_le_p(buf + te + 0x14);
+        if (nva < physfirst || e32va < physfirst ||
+            (uint64_t)nva - physfirst + 7 > len ||
+            (uint64_t)e32va - physfirst + 12 > len) {
+            continue;
+        }
+        if (!g_ascii_strncasecmp((char *)buf + (nva - physfirst), "nk.exe",
+                                 7)) {
+            entry = ldl_le_p(buf + (e32va - physfirst) + 8) +
+                    ldl_le_p(buf + (e32va - physfirst) + 4);
+            break;
+        }
+    }
+    if (!entry) {
+        error_report("clarion-qy7: no nk.exe in the kernel image in flash");
+        exit(1);
+    }
+    rom_add_blob_fixed("qy7.nk1", buf, len, phys);
+    info_report("clarion-qy7: no boot loaders in flash; built-in loader "
+                "copied the kernel image (0x%x bytes) to 0x%08x, entry "
+                "0x%08x", len, phys, entry);
+    return entry;
 }
 
 static void qy7_report_invalid_model(const char *model)
@@ -982,6 +1083,7 @@ static void qy7_init(MachineState *machine)
                 clarion_qy7_int2_timer_irq(int2, 2), NULL);
     reset = g_new0(QY7ResetData, 1);
     reset->cpu = cpu;
+    reset->entry = 0xa0000000;
     qemu_register_reset(qy7_reset, reset);
     memory_region_init_ram(ram, NULL, "qy7.ram", QY7_RAM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, QY7_RAM_BASE, ram);
@@ -1006,6 +1108,10 @@ static void qy7_init(MachineState *machine)
                           dinfo ? blk_by_legacy_dinfo(dinfo) : NULL, 64 * KiB,
                           1, 2, 0x0001, 0x227e, 0x2220, 0x2200, 0x555, 0x2aa,
                           0);
+
+    if (dinfo && !qy7_nor_has_ipl(blk_by_legacy_dinfo(dinfo))) {
+        reset->entry = qy7_builtin_load_nk1(blk_by_legacy_dinfo(dinfo));
+    }
 
     clarion_sh4_core_init(cpu, sysmem);
     du = qdev_new(TYPE_CLARION_DU);

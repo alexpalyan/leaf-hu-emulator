@@ -18,6 +18,24 @@ For QY7, the launcher defaults to `-icount shift=2,sleep=off` when no
 time during idle periods. Pass `-icount shift=2,sleep=on` explicitly to opt
 back into host-time sleeping.
 
+## Flash images without boot loaders
+
+A unit's NOR starts with the IPL, and the later boot stages copy the kernel
+image (NK1, at NOR `0x40000`) to RAM. When the first bytes of the NOR image
+are erased (`0xFF`), the machine takes this as an image with no boot loaders
+and loads the kernel itself: it reads the Windows CE ROM header at
+`0x40000`, copies the image to its load address and starts the CPU at the
+`nk.exe` entry point. QEMU prints one `built-in loader` line when it does so.
+
+This lets an image that holds only the `PROD` block and NK1 run, for example
+one assembled from firmware defaults so that it carries no data of a real
+unit. A complete dump is not affected: it boots through its own IPL as
+before. The updater path of the boot loaders (boot mode flag, update card
+checks) does not exist on this route.
+
+Checked with a `QY7200ND` image (`X110NBNI.147`): the map appears and MENU
+opens about three minutes after start.
+
 ## GPS receiver
 
 The QY7 receiver sends A0 frames on SCIF7. QEMU generates the receiver's
