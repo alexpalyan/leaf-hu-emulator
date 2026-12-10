@@ -722,7 +722,12 @@ static int qy8_ublox_sink(void *opaque, const uint8_t *buf, int len)
 #define QY8_TMU_SPI0        32          /* channel n -> SPI 32+n -> IRQ 64+n;
                                            verified: eboot enables IRQ 65
                                            when channel 1 starts */
-#define QY8_PCLK            65000000    /* P-clock R8A7778 */
+/*
+ * OAL nk.exe init at 0x88013800 uses r1=3125; its
+ * QueryPerformanceFrequency helper reports r1 * 1000. With TPSC=1 (/16),
+ * the OAL's 3.125 MHz count rate requires a 50 MHz TMU input clock.
+ */
+#define QY8_PCLK            50000000
 
 #define TMU_TOCR    0x00
 #define TMU_TSTR    0x04
