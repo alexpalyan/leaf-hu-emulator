@@ -302,6 +302,7 @@ typedef int (*QTexUpload)(void *, unsigned int, int, int, const unsigned char *,
                           size_t);
 typedef int (*QTexParam)(void *, unsigned int, int, int);
 typedef int (*QTexBind)(void *, unsigned int, int);
+typedef int (*QTexDelete)(void *, unsigned int);
 typedef int (*QTargetCopy)(void *, void *, unsigned int);
 typedef int (*QSetSampler)(void *, void *, const char *, unsigned int, int);
 typedef const char *(*QLastError)(void *);
@@ -323,6 +324,7 @@ static QLastError q_last_error;
 static QTexUpload q_tex_upload;
 static QTexParam q_tex_param;
 static QTexBind q_tex_bind;
+static QTexDelete q_tex_delete;
 static QTargetCopy q_target_copy;
 static QSetSampler q_set_sampler;
 static void json_quote(GString *s, const char *v);
@@ -344,15 +346,20 @@ static char *loc_key(uint32_t program, int loc)
 {
     return g_strdup_printf("%08x:%d", program, loc);
 }
+/* Set while one draw is mirrored: a failure then drops that draw only. */
+static gboolean in_draw;
+
 static gboolean mirror_fail(const char *what)
 {
-    mirror_stopped = TRUE;
+    if (!in_draw) {
+        mirror_stopped = TRUE;
+    }
     const char *detail =
         mirror_ctx && q_last_error ? q_last_error(mirror_ctx) : NULL;
     GString *s = g_string_new(NULL);
     g_string_append_printf(
-        s, "{\"seq\":\"%" PRIu64 "\",\"kind\":\"mirror_error\",\"what\":",
-        next_seq++);
+        s, "{\"seq\":\"%" PRIu64 "\",\"kind\":\"%s\",\"what\":", next_seq++,
+        in_draw ? "mirror_draw_skip" : "mirror_error");
     json_quote(s, what);
     g_string_append(s, ",\"detail\":");
     if (detail) {
@@ -386,6 +393,7 @@ static void load_cpu_qy8r_symbols(void)
     q_tex_upload = qy8r_texture_upload_rgba8;
     q_tex_param = qy8r_texture_parameter;
     q_tex_bind = qy8r_texture_bind;
+    q_tex_delete = qy8r_texture_delete;
     q_target_copy = qy8r_target_copy_texture;
     q_set_sampler = qy8r_texture_set_sampler;
 }
@@ -438,6 +446,8 @@ static gboolean load_angle_qy8r_symbols(void)
     SYM(q_tex_upload, "qy8r_texture_upload_rgba8");
     SYM(q_tex_param, "qy8r_texture_parameter");
     SYM(q_tex_bind, "qy8r_texture_bind");
+    /* Absent from older render libraries; their table then only grows. */
+    q_tex_delete = (QTexDelete)dlsym(mirror_lib, "qy8r_texture_delete");
     SYM(q_target_copy, "qy8r_target_copy_texture");
     SYM(q_set_sampler, "qy8r_texture_set_sampler");
 #undef SYM
@@ -888,7 +898,7 @@ static gboolean prepare_draw_capture(DrawCapture *draw)
 }
 
 static gboolean read_vertex_values(const VertexAttr *attribute, uint32_t first,
-                                   uint32_t count, float values[16])
+                                   uint32_t count, float *values)
 {
     int stride = attribute->stride ? attribute->stride : attribute->size * 4;
 
@@ -906,6 +916,9 @@ static gboolean read_vertex_values(const VertexAttr *attribute, uint32_t first,
     }
     return TRUE;
 }
+
+/* The software renderer takes at most this many vertices in one draw. */
+#define MAX_DRAW_VERTICES 4096
 
 /* Attribute locations belong to one program and affect its active draw. */
 static gboolean apply_draw_attributes(const DrawCapture *draw)
@@ -925,10 +938,11 @@ static gboolean apply_draw_attributes(const DrawCapture *draw)
                 ? &attrs[location]
                 : NULL;
         if (!attribute || !attribute->enabled || attribute->type != 0x1406 ||
-            !attribute->size || attribute->size > 4 || draw->count > 4) {
+            !attribute->size || attribute->size > 4 || !draw->count ||
+            draw->count > MAX_DRAW_VERTICES) {
             return mirror_fail("unsupported active vertex attribute");
         }
-        float values[16] = { 0 };
+        g_autofree float *values = g_new0(float, draw->count * attribute->size);
         if (!read_vertex_values(attribute, draw->first, draw->count, values)) {
             return FALSE;
         }
@@ -974,8 +988,7 @@ static gboolean execute_draw_capture(DrawCapture *draw)
 {
     if (!q_blend(mirror_ctx, blend_enabled, blend_func[0], blend_func[1],
                  blend_func[2], blend_func[3], blend_color) ||
-        !q_draw(mirror_ctx, (int)draw->mode, (int)draw->first,
-                (int)draw->count) ||
+        !q_draw(mirror_ctx, (int)draw->mode, 0, (int)draw->count) ||
         !q_read_rect(mirror_ctx, mirror_target, draw->after, draw->bytes)) {
         return mirror_fail("draw/read target");
     }
@@ -1095,6 +1108,11 @@ static gboolean capture_draw(uint64_t call_id, uint32_t mode, uint32_t first,
                          .first = first,
                          .count = count,
                          .started_us = started_us };
+    /* A renderer that cannot start stays a hard stop. */
+    if (!mirror_ctx && !load_qy8r()) {
+        return FALSE;
+    }
+    in_draw = TRUE;
     gboolean ok = prepare_draw_capture(&draw);
     if (ok) {
         ok = apply_draw_attributes(&draw);
@@ -1115,6 +1133,7 @@ static gboolean capture_draw(uint64_t call_id, uint32_t mode, uint32_t first,
         emit(event);
         g_string_free(event, TRUE);
     }
+    in_draw = FALSE;
     g_free(draw.mask_path);
     g_free(draw.mask);
     g_free(draw.after);
@@ -1749,6 +1768,30 @@ static void handle_state_glbindtexture(Pending *pending_call)
         return;
     }
     bound_textures[active_texture_unit] = (uint32_t)args[1];
+}
+
+/* The host renderer has a fixed texture table, so deletes must reach it. */
+static void handle_state_gldeletetextures(Pending *pending_call)
+{
+    uint64_t *args = pending_call->args;
+    uint32_t count = MIN((uint32_t)args[0], 4096u);
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t id = 0;
+
+        if (!read_u32(args[1] + i * 4, &id) || !id) {
+            continue;
+        }
+        g_hash_table_remove(textures, idkey(id));
+        for (size_t unit = 0; unit < G_N_ELEMENTS(bound_textures); unit++) {
+            if (bound_textures[unit] == id) {
+                bound_textures[unit] = 0;
+            }
+        }
+        if (mirror_ctx && q_tex_delete) {
+            q_tex_delete(mirror_ctx, id);
+        }
+    }
 }
 
 /* Guest state follows submission order so later draws see the same GL state. */
@@ -3535,7 +3578,7 @@ static const Qy8RenderDispatch render_dispatch_table[] = {
       .service_class = 0,
       .dynamic_entry = FALSE },
     { .name = "glDeleteTextures",
-      .entry = NULL,
+      .entry = handle_state_gldeletetextures,
       .returned = NULL,
       .journal = NULL,
       .variant = QY8_RENDER_VARIANT_GLDELETETEXTURES,

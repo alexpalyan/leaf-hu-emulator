@@ -44,6 +44,8 @@ typedef struct {
     int old_level;
     int feat;
     int enabled;
+    bool slew_lost_ticks;
+    uint64_t lost_ticks;
     qemu_irq irq;
 } SHTimerState;
 
@@ -85,6 +87,7 @@ static void sh_timer_write(void *opaque, hwaddr offset, uint32_t value)
 {
     SHTimerState *s = opaque;
     int freq;
+    bool clear_unf = false;
 
     switch (offset >> 2) {
     case OFFSET_TCOR:
@@ -164,6 +167,7 @@ static void sh_timer_write(void *opaque, hwaddr offset, uint32_t value)
                           "%s: Reserved ICPE value\n", __func__);
         }
         if ((value & TIMER_TCR_UNF) == 0) {
+            clear_unf = s->int_level;
             s->int_level = 0;
         }
 
@@ -188,6 +192,11 @@ static void sh_timer_write(void *opaque, hwaddr offset, uint32_t value)
             ptimer_run(s->timer, 0);
         }
         ptimer_transaction_commit(s->timer);
+        if (clear_unf && s->slew_lost_ticks && s->lost_ticks) {
+            sh_timer_update(s);
+            s->lost_ticks--;
+            s->int_level = 1;
+        }
         break;
     case OFFSET_TCPR:
         if (s->feat & TIMER_FEAT_CAPT) {
@@ -221,11 +230,19 @@ static void sh_timer_start_stop(void *opaque, int enable)
 static void sh_timer_tick(void *opaque)
 {
     SHTimerState *s = opaque;
+
+    if (s->int_level) {
+        if (s->slew_lost_ticks && s->lost_ticks < UINT64_MAX) {
+            s->lost_ticks++;
+        }
+        return;
+    }
     s->int_level = s->enabled;
     sh_timer_update(s);
 }
 
-static void *sh_timer_init(uint32_t freq, int feat, qemu_irq irq)
+static void *sh_timer_init(uint32_t freq, int feat, bool slew_lost_ticks,
+                           qemu_irq irq)
 {
     SHTimerState *s;
 
@@ -237,6 +254,7 @@ static void *sh_timer_init(uint32_t freq, int feat, qemu_irq irq)
     s->tcpr = 0xdeadbeef;
     s->tcr = 0;
     s->enabled = 0;
+    s->slew_lost_ticks = slew_lost_ticks;
     s->irq = irq;
 
     s->timer = ptimer_init(sh_timer_tick, s, PTIMER_POLICY_LEGACY);
@@ -344,7 +362,8 @@ static const MemoryRegionOps tmu012_ops = {
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
-void tmu012_init(MemoryRegion *sysmem, hwaddr base, int feat, uint32_t freq,
+void tmu012_init_with_lost_tick_policy(MemoryRegion *sysmem, hwaddr base,
+                 int feat, uint32_t freq, bool slew_lost_ticks,
                  qemu_irq ch0_irq, qemu_irq ch1_irq,
                  qemu_irq ch2_irq0, qemu_irq ch2_irq1)
 {
@@ -353,11 +372,12 @@ void tmu012_init(MemoryRegion *sysmem, hwaddr base, int feat, uint32_t freq,
 
     s = g_malloc0(sizeof(*s));
     s->feat = feat;
-    s->timer[0] = sh_timer_init(freq, timer_feat, ch0_irq);
-    s->timer[1] = sh_timer_init(freq, timer_feat, ch1_irq);
+    s->timer[0] = sh_timer_init(freq, timer_feat, slew_lost_ticks, ch0_irq);
+    s->timer[1] = sh_timer_init(freq, timer_feat, slew_lost_ticks, ch1_irq);
     if (feat & TMU012_FEAT_3CHAN) {
         s->timer[2] = sh_timer_init(freq, timer_feat | TIMER_FEAT_CAPT,
-                                    ch2_irq0); /* ch2_irq1 not supported */
+                                    slew_lost_ticks, ch2_irq0);
+        /* ch2_irq1 not supported */
     }
 
     memory_region_init_io(&s->iomem, NULL, &tmu012_ops, s, "timer", 0x30);
@@ -370,4 +390,12 @@ void tmu012_init(MemoryRegion *sysmem, hwaddr base, int feat, uint32_t freq,
                              &s->iomem, 0, memory_region_size(&s->iomem));
     memory_region_add_subregion(sysmem, A7ADDR(base), &s->iomem_a7);
     /* ??? Save/restore.  */
+}
+
+void tmu012_init(MemoryRegion *sysmem, hwaddr base, int feat, uint32_t freq,
+                 qemu_irq ch0_irq, qemu_irq ch1_irq,
+                 qemu_irq ch2_irq0, qemu_irq ch2_irq1)
+{
+    tmu012_init_with_lost_tick_policy(sysmem, base, feat, freq, false,
+                                      ch0_irq, ch1_irq, ch2_irq0, ch2_irq1);
 }

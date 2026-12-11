@@ -30,6 +30,7 @@
 #include "qemu/units.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "trace.h"
 #include "hw/core/boards.h"
 #include "hw/misc/clarion_boards.h"
 #include "hw/core/sysbus.h"
@@ -250,6 +251,8 @@ static int qy8_scif_chr_index(int scif)
 
 #define BCTL_STATUS         0x00
 #define BCTL_DIPSW          0x02
+#define BCTL_OUTPUT         0x04
+#define BCTL_ANT_PWR        0x0004
 
 /* Status bits polled by the bootloader in loop @0x1148 (see below). */
 #define BCTL_ST_PWR         0x0080
@@ -775,7 +778,12 @@ static int qy8_ublox_sink(void *opaque, const uint8_t *buf, int len)
 #define QY8_TMU_SPI0        32          /* channel n -> SPI 32+n -> IRQ 64+n;
                                            verified: eboot enables IRQ 65
                                            when channel 1 starts */
-#define QY8_PCLK            65000000    /* P-clock R8A7778 */
+/*
+ * OAL nk.exe init at 0x88013800 uses r1=3125; its
+ * QueryPerformanceFrequency helper reports r1 * 1000. With TPSC=1 (/16),
+ * the OAL's 3.125 MHz count rate requires a 50 MHz TMU input clock.
+ */
+#define QY8_PCLK            50000000
 
 #define TMU_TOCR    0x00
 #define TMU_TSTR    0x04
@@ -790,7 +798,10 @@ typedef struct Qy8TmuChan {
     qemu_irq irq;
     uint32_t tcor;
     uint16_t tcr;
+    uint64_t lost_ticks;
+    uint8_t channel;
     bool running;
+    bool slew_lost_ticks;
 } Qy8TmuChan;
 
 typedef struct Qy8Tmu {
@@ -809,6 +820,17 @@ static void qy8_tmu_tick(void *opaque)
 {
     Qy8TmuChan *c = opaque;
 
+    trace_qy8_tmu_tick(c->channel, !!(c->tcr & TCR_UNF), c->lost_ticks);
+    /* Count only timer callbacks whose UNF cannot reach the guest yet. */
+    if ((c->tcr & TCR_UNF) && c->slew_lost_ticks) {
+        if (c->lost_ticks < UINT64_MAX) {
+            c->lost_ticks++;
+        }
+        return;
+    }
+    if (c->tcr & TCR_UNF) {
+        return;
+    }
     c->tcr |= TCR_UNF;
     qy8_tmu_chan_update_irq(c);
 }
@@ -899,7 +921,16 @@ static void qy8_tmu_write(void *opaque, hwaddr addr, uint64_t val,
         }
         if (addr == b + 8) {
             /* Clear UNF by writing zero to this bit. */
-            c->tcr = (val & ~TCR_UNF) | (c->tcr & val & TCR_UNF);
+            if (val & TCR_UNF) {
+                c->tcr = (val & ~TCR_UNF) | (c->tcr & TCR_UNF);
+            } else {
+                c->tcr = val & ~TCR_UNF;
+                qy8_tmu_chan_update_irq(c);
+                if (c->lost_ticks) {
+                    c->lost_ticks--;
+                    c->tcr |= TCR_UNF;
+                }
+            }
             if (c->running) {
                 ptimer_transaction_begin(c->ptimer);
                 ptimer_set_freq(c->ptimer, qy8_tmu_freq(c));
@@ -941,6 +972,7 @@ typedef struct Qy8Bctl {
     MemoryRegion mr;
     uint16_t reg[QY8_BCTL_SIZE / 2];
     SDBus *sd[QY8_NUM_SDHI];    /* SDHI buses provide card-detect state */
+    DeviceState *motion;        /* ADC channel 4 follows the antenna power bit */
 } Qy8Bctl;
 
 /*
@@ -993,6 +1025,10 @@ static void qy8_bctl_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
     b->reg[addr >> 1] = val;
+    /* GPI1: IOCTL 0x800a20e4 (GPS antenna power) is bit 2 of the word at +0x04 */
+    if (addr == BCTL_OUTPUT && b->motion) {
+        clarion_motion_sensors_set_ant_power(b->motion, val & BCTL_ANT_PWR);
+    }
 }
 
 static const MemoryRegionOps qy8_bctl_ops = {
@@ -1530,6 +1566,8 @@ typedef struct Qy8Rst {
     uint32_t wtcnt;
     uint32_t wdt_period;
     uint32_t rst_wdt;
+    uint32_t rstcr;
+    bool wdt_reset_inhibited;
 } Qy8Rst;
 
 #define QY8_NUM_MSTP 6
@@ -1573,17 +1611,33 @@ static const MemoryRegionOps qy8_mstp_ops = {
 };
 
 /*
- * QY8652NB nk.exe @0x88015D34 enables the watchdog at 0xFFCC0004 and
- * spins at 0x88015D40. The board launcher handles the resulting overflow
- * as a fresh process and preserves read-only session overlays.
+ * QY8652NB nk.exe sets RSTCR bit 0 at 0x88022EE0 after clearing the WTCSR
+ * overflow flag at 0x88022EC0. The usual kernel path later feeds WTCNT with
+ * zero. The updater path at 0x88015D20 instead configures a nonzero timeout,
+ * enables WTCSR at 0x88015D3C, and spins at 0x88015D40.
+ *
+ * INFERENCE: RSTCR bit 0 selects the normal no-reset watchdog mode; a later
+ * nonzero WTCNT configuration is the guest's explicit request to arm a
+ * reset timeout (as in the updater). The firmware confirms the accesses and
+ * ordering, but does not name the bit.
  */
 #define QY8_RST_BASE 0xFFCC0000
 
 static void qy8_rst_expire(void *opaque)
 {
-    (void)opaque;
+    Qy8Rst *s = opaque;
+
+    if (s->wdt_reset_inhibited) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "qy8.rst: watchdog overflow at virtual %" PRId64
+                      " ms; reset inhibited by RSTCR\n",
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+        return;
+    }
     qemu_log_mask(LOG_GUEST_ERROR,
-                  "qy8.rst: watchdog overflow; power cycling QEMU\n");
+                  "qy8.rst: watchdog overflow at virtual %" PRId64
+                  " ms; power cycling QEMU\n",
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
     qemu_system_shutdown_request_with_code(
         SHUTDOWN_CAUSE_GUEST_SHUTDOWN,
         CLARION_POWER_CYCLE_EXIT_CODE);
@@ -1592,19 +1646,28 @@ static void qy8_rst_expire(void *opaque)
 static uint64_t qy8_rst_read(void *opaque, hwaddr addr, unsigned size)
 {
     Qy8Rst *s = opaque;
+    uint32_t value;
 
     (void)size;
 
     switch (addr) {
     case 0:
-        return s->wtcnt;
+        value = s->wtcnt;
+        break;
     case 4:
-        return s->wtcsr;
+        value = s->wtcsr;
+        break;
     case 8:
-        return s->rst_wdt;
+        value = s->rst_wdt;
+        break;
+    case 12:
+        value = s->rstcr;
+        break;
     default:
-        return 0;
+        value = 0;
+        break;
     }
+    return value;
 }
 
 static void qy8_rst_reload(Qy8Rst *s)
@@ -1631,11 +1694,14 @@ static void qy8_rst_write(void *opaque, hwaddr addr, uint64_t val,
     if (size != 4) {
         return;
     }
-
     if (addr == 0 && (val >> 24) == 0x5A) {
         s->wtcnt = val & 0x00FFFFFF;
         if (s->wtcnt > s->wdt_period) {
             s->wdt_period = s->wtcnt;
+        }
+        /* A nonzero reload arms the one-shot reset path used by the updater. */
+        if (s->wtcnt != 0) {
+            s->wdt_reset_inhibited = false;
         }
         if (s->wtcsr & 0x80) {
             qy8_rst_reload(s);
@@ -1663,6 +1729,9 @@ static void qy8_rst_write(void *opaque, hwaddr addr, uint64_t val,
         if (s->wtcsr & 0x80) {
             qy8_rst_reload(s);
         }
+    } else if (addr == 12 && (val >> 16) == 0xA55A) {
+        s->rstcr = val & 0xFFFF;
+        s->wdt_reset_inhibited = (s->rstcr & 1) != 0;
     } else {
         qemu_log_mask(LOG_UNIMP,
                       "qy8.rst: unmodeled write offset=0x%"
@@ -1800,11 +1869,22 @@ OBJECT_DECLARE_SIMPLE_TYPE(Qy8MachineState, QY8_MACHINE)
 typedef struct Qy8BoardProperties {
     const char *name;           /* board= value, build prefix in lower case */
     bool tma616;
+    uint32_t gyro_offset;       /* ADC register of the gyro channel */
+    uint32_t gyro_zero;
+    uint32_t adc4_ant_off;      /* ADC channel 4 (+0x40), antenna power off */
+    uint32_t adc4_ant_on;       /* same, antenna power on */
 } Qy8BoardProperties;
 
 static const Qy8BoardProperties qy8_board_properties[] = {
-    { "g214", true },
-    { "g218", false },
+    /* G214 navdrv reads the same ADC channels as G218 (PROD driver type 2) */
+    { "g214", true, 0x030, 0x5000, 0x9000, 0x8000 },
+    /* G218 antenna check: (off - on) / 10 must be 0x54..0x3ba, here 410 */
+    { "g218", false, 0x030, 0x5000, 0x9000, 0x8000 },
+};
+
+/* string settings of the CAN TCU responder; index into tcu_ident[] */
+static const char *const qy8_tcu_ident_props[] = {
+    "tcu-id", "sim-id", "vin", "tcu-sw-version", "tcu-hw-version",
 };
 
 struct Qy8MachineState {
@@ -1859,6 +1939,7 @@ struct Qy8MachineState {
     double gps_course;
     uint32_t speed_kmh;
     double yaw_rate;
+    bool tmu_slew_lost_ticks;
     bool i2c4_on;               /* opt-in bounded R-Car I2C4 model */
     bool i2c4_recorder_on;      /* opt-in I2C4 transaction recorder */
     bool tma460_on;             /* opt-in bounded TMA460 model */
@@ -1884,6 +1965,8 @@ struct Qy8MachineState {
     char *can_replay_path;
     bool tcu_auto_reply;
     int tcu_state_reply;
+    char *tcu_ident[5];
+    bool tcu_ready;
 
     MemoryRegion flash;          /* only when flash is provided as ROM */
     DriveInfo *flash_drive;      /* -drive if=pflash: writable copy */
@@ -2444,8 +2527,14 @@ static void qy8_init(MachineState *machine)
     qdev_prop_set_bit(s->motion_sensors, "level-irq", true);
     qdev_prop_set_bit(s->motion_sensors, "a7-alias", false);
     qdev_prop_set_uint32(s->motion_sensors, "pulses-per-km", 5096);
-    qdev_prop_set_uint32(s->motion_sensors, "gyro-offset", 0x040);
-    qdev_prop_set_uint32(s->motion_sensors, "gyro-zero", 0x4000);
+    qdev_prop_set_uint32(s->motion_sensors, "gyro-offset",
+                         s->board_properties->gyro_offset);
+    qdev_prop_set_uint32(s->motion_sensors, "gyro-zero",
+                         s->board_properties->gyro_zero);
+    qdev_prop_set_uint32(s->motion_sensors, "adc4-ant-off",
+                         s->board_properties->adc4_ant_off);
+    qdev_prop_set_uint32(s->motion_sensors, "adc4-ant-on",
+                         s->board_properties->adc4_ant_on);
     qdev_prop_set_uint32(s->motion_sensors, "speed-kmh", s->speed_kmh);
     object_property_add_child(OBJECT(s), "motion-sensors",
                               OBJECT(s->motion_sensors));
@@ -2672,6 +2761,8 @@ static void qy8_init(MachineState *machine)
         Qy8TmuChan *c = &s->tmu.ch[i];
 
         c->irq = qdev_get_gpio_in(s->gic, QY8_TMU_SPI0 + i);
+        c->channel = i;
+        c->slew_lost_ticks = s->tmu_slew_lost_ticks;
         c->ptimer = ptimer_init(qy8_tmu_tick, c, PTIMER_POLICY_LEGACY);
         c->tcor = 0xffffffff;
     }
@@ -2709,6 +2800,7 @@ static void qy8_init(MachineState *machine)
     qy8_bctl_set_inputs(s);
     s->bctl.reg[BCTL_DIPSW >> 1] = (s->dipsw & 7) |
         (s->gpio_port10 ? BCTL_DIPSW_AUDIO_M : 0);
+    s->bctl.motion = s->motion_sensors;
     memory_region_init_io(&s->bctl.mr, NULL, &qy8_bctl_ops, &s->bctl,
                           "qy8.bctl", QY8_BCTL_SIZE);
     /* Overrides the sram1 window because the board uses the same CS. */
@@ -2896,6 +2988,15 @@ static void qy8_init(MachineState *machine)
                                  s->tcu_auto_reply, &error_fatal);
         object_property_set_int(OBJECT(s->can), "tcu-state-reply",
                                 s->tcu_state_reply, &error_fatal);
+        object_property_set_bool(OBJECT(s->can), "tcu-ready", s->tcu_ready,
+                                 &error_fatal);
+        for (int i = 0; i < ARRAY_SIZE(qy8_tcu_ident_props); i++) {
+            if (s->tcu_ident[i]) {
+                object_property_set_str(OBJECT(s->can),
+                                        qy8_tcu_ident_props[i],
+                                        s->tcu_ident[i], &error_fatal);
+            }
+        }
         if (*s->can_log_path) {
             object_property_set_str(OBJECT(s->can), "can-log",
                                     s->can_log_path, &error_fatal);
@@ -3304,6 +3405,93 @@ static void qy8_tcu_state_reply_set(Object *obj, Visitor *v,
     }
 }
 
+static bool qy8_tcu_ready_get(Object *obj, Error **errp)
+{
+    return QY8_MACHINE(obj)->tcu_ready;
+}
+
+static void qy8_tcu_ready_set(Object *obj, bool value, Error **errp)
+{
+    Qy8MachineState *s = QY8_MACHINE(obj);
+
+    s->tcu_ready = value;
+    if (s->can) {
+        object_property_set_bool(OBJECT(s->can), "tcu-ready", value, errp);
+    }
+}
+
+static char *qy8_tcu_ident_get(Object *obj, int i, Error **errp)
+{
+    return g_strdup(QY8_MACHINE(obj)->tcu_ident[i] ?: "");
+}
+
+static void qy8_tcu_ident_set(Object *obj, int i, const char *value,
+                              Error **errp)
+{
+    Qy8MachineState *s = QY8_MACHINE(obj);
+
+    if (s->can) {
+        if (!object_property_set_str(OBJECT(s->can), qy8_tcu_ident_props[i],
+                                     value, errp)) {
+            return;
+        }
+    }
+    g_free(s->tcu_ident[i]);
+    s->tcu_ident[i] = g_strdup(value);
+}
+
+static char *qy8_tcu_id_get(Object *obj, Error **errp)
+{
+    return qy8_tcu_ident_get(obj, 0, errp);
+}
+
+static void qy8_tcu_id_set(Object *obj, const char *value, Error **errp)
+{
+    qy8_tcu_ident_set(obj, 0, value, errp);
+}
+
+static char *qy8_sim_id_get(Object *obj, Error **errp)
+{
+    return qy8_tcu_ident_get(obj, 1, errp);
+}
+
+static void qy8_sim_id_set(Object *obj, const char *value, Error **errp)
+{
+    qy8_tcu_ident_set(obj, 1, value, errp);
+}
+
+static char *qy8_vin_get(Object *obj, Error **errp)
+{
+    return qy8_tcu_ident_get(obj, 2, errp);
+}
+
+static void qy8_vin_set(Object *obj, const char *value, Error **errp)
+{
+    qy8_tcu_ident_set(obj, 2, value, errp);
+}
+
+static char *qy8_tcu_sw_version_get(Object *obj, Error **errp)
+{
+    return qy8_tcu_ident_get(obj, 3, errp);
+}
+
+static void qy8_tcu_sw_version_set(Object *obj, const char *value,
+                                   Error **errp)
+{
+    qy8_tcu_ident_set(obj, 3, value, errp);
+}
+
+static char *qy8_tcu_hw_version_get(Object *obj, Error **errp)
+{
+    return qy8_tcu_ident_get(obj, 4, errp);
+}
+
+static void qy8_tcu_hw_version_set(Object *obj, const char *value,
+                                   Error **errp)
+{
+    qy8_tcu_ident_set(obj, 4, value, errp);
+}
+
 static bool qy8_micom_get(Object *obj, Error **errp)
 {
     return QY8_MACHINE(obj)->micom_on;
@@ -3389,6 +3577,27 @@ static char *qy8_shcore_get(Object *obj, Error **errp)
     return g_strdup(QY8_MACHINE(obj)->shcore_mode);
 }
 
+static char *qy8_tmu_lost_ticks_get(Object *obj, Error **errp)
+{
+    Qy8MachineState *s = QY8_MACHINE(obj);
+
+    return g_strdup(s->tmu_slew_lost_ticks ? "slew" : "discard");
+}
+
+static void qy8_tmu_lost_ticks_set(Object *obj, const char *value,
+                                  Error **errp)
+{
+    Qy8MachineState *s = QY8_MACHINE(obj);
+
+    if (strcmp(value, "slew") && strcmp(value, "discard")) {
+        error_setg(errp,
+                   "invalid tmu-lost-ticks '%s' (expected slew or discard)",
+                   value);
+        return;
+    }
+    s->tmu_slew_lost_ticks = !strcmp(value, "slew");
+}
+
 static void qy8_shcore_set(Object *obj, const char *value, Error **errp)
 {
     Qy8MachineState *s = QY8_MACHINE(obj);
@@ -3441,6 +3650,12 @@ static void qy8_machine_instance_init(Object *obj)
     s->tcu_chardev = g_strdup("tcu");
     s->tcu_netdev = g_strdup("");
     s->tcu_on = true;
+    s->tmu_slew_lost_ticks = true;
+    object_property_add_str(obj, "tmu-lost-ticks", qy8_tmu_lost_ticks_get,
+                            qy8_tmu_lost_ticks_set);
+    object_property_set_description(obj, "tmu-lost-ticks",
+        "TMU overflow policy: replay coalesced overflows (slew, default) "
+        "or discard");
     object_property_add_bool(obj, "tcu", qy8_tcu_get, qy8_tcu_set);
     object_property_set_description(obj, "tcu",
         "attach the Sierra CDC ACM TCU modem (default on)");
@@ -3486,6 +3701,27 @@ static void qy8_machine_instance_init(Object *obj)
                         NULL, NULL);
     object_property_set_description(obj, "tcu-state-reply",
         "return a configured TCU state for HU ReadTcuState; -1 disables it");
+    object_property_add_bool(obj, "tcu-ready", qy8_tcu_ready_get,
+                             qy8_tcu_ready_set);
+    object_property_set_description(obj, "tcu-ready",
+        "report GSM service and answer the upload-permit settings");
+    object_property_add_str(obj, "tcu-id", qy8_tcu_id_get, qy8_tcu_id_set);
+    object_property_set_description(obj, "tcu-id",
+        "TCU ID in the CAN ID_INFO reply, up to 20 characters");
+    object_property_add_str(obj, "sim-id", qy8_sim_id_get, qy8_sim_id_set);
+    object_property_set_description(obj, "sim-id",
+        "SIM ID (ICCID) in the CAN ID_INFO reply, up to 20 characters");
+    object_property_add_str(obj, "vin", qy8_vin_get, qy8_vin_set);
+    object_property_set_description(obj, "vin",
+        "VIN in the CAN ID_INFO reply, up to 17 characters");
+    object_property_add_str(obj, "tcu-sw-version", qy8_tcu_sw_version_get,
+                            qy8_tcu_sw_version_set);
+    object_property_set_description(obj, "tcu-sw-version",
+        "TCU software version in the CAN replies, as three numbers a.b.c");
+    object_property_add_str(obj, "tcu-hw-version", qy8_tcu_hw_version_get,
+                            qy8_tcu_hw_version_set);
+    object_property_set_description(obj, "tcu-hw-version",
+        "TCU hardware version in the CAN replies, as three numbers a.b.c");
     object_property_add_str(obj, "can-replay", NULL, qy8_can_replay_set);
     object_property_set_description(obj, "can-replay",
         "replay period_ms ID#DATA lines from this file");

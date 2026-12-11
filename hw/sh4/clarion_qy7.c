@@ -144,6 +144,7 @@ typedef struct QY7MachineState {
     uint32_t du_dotclk;
     uint32_t du_panel_width;
     uint32_t du_panel_height;
+    bool tmu_slew_lost_ticks;
 } QY7MachineState;
 
 typedef struct QY7DispSink {
@@ -164,6 +165,27 @@ static void qy7_get_gps_course(Object *obj, Visitor *v, const char *name,
                                void *opaque, Error **errp);
 static void qy7_set_gps_course(Object *obj, Visitor *v, const char *name,
                                void *opaque, Error **errp);
+
+static char *qy7_tmu_lost_ticks_get(Object *obj, Error **errp)
+{
+    QY7MachineState *s = (QY7MachineState *)obj;
+
+    return g_strdup(s->tmu_slew_lost_ticks ? "slew" : "discard");
+}
+
+static void qy7_tmu_lost_ticks_set(Object *obj, const char *value,
+                                   Error **errp)
+{
+    QY7MachineState *s = (QY7MachineState *)obj;
+
+    if (strcmp(value, "slew") && strcmp(value, "discard")) {
+        error_setg(errp,
+                   "invalid tmu-lost-ticks '%s' (expected slew or discard)",
+                   value);
+        return;
+    }
+    s->tmu_slew_lost_ticks = !strcmp(value, "slew");
+}
 
 static void qy7_gps_position_update(QY7MachineState *s)
 {
@@ -243,6 +265,12 @@ static void qy7_machine_instance_init(Object *obj)
     QY7MachineState *s = (QY7MachineState *)obj;
 
     s->dipsw = CLARION_QY7_DEFAULT_DIPSW;
+    s->tmu_slew_lost_ticks = true;
+    object_property_add_str(obj, "tmu-lost-ticks", qy7_tmu_lost_ticks_get,
+                            qy7_tmu_lost_ticks_set);
+    object_property_set_description(obj, "tmu-lost-ticks",
+        "TMU overflow policy: replay coalesced overflows (slew, default) "
+        "or discard");
     s->wdt_pclk_hz = QY7_WDT_PCLK;
     s->speed_kmh = 0;
     s->vehicle_pulses_per_km = 5096;
@@ -1037,9 +1065,11 @@ static void qy7_init(MachineState *machine)
         sysbus_connect_irq(SYS_BUS_DEVICE(dmac), i,
                            clarion_qy7_int2_hpb_channel_irq(int2, i));
     }
-    tmu012_init(sysmem, 0xffd80000,
+    tmu012_init_with_lost_tick_policy(
+                sysmem, 0xffd80000,
                 TMU012_FEAT_TOCR | TMU012_FEAT_3CHAN | TMU012_FEAT_EXTCLK,
-                QY7_TMU_CLOCK, clarion_qy7_int2_timer_irq(int2, 0),
+                QY7_TMU_CLOCK, qmachine->tmu_slew_lost_ticks,
+                clarion_qy7_int2_timer_irq(int2, 0),
                 clarion_qy7_int2_timer_irq(int2, 1),
                 clarion_qy7_int2_timer_irq(int2, 2), NULL);
     reset = g_new0(QY7ResetData, 1);
