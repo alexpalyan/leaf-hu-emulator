@@ -3462,6 +3462,9 @@ if qy8r_needed
   qy8r_proj = subproject('qy8r')
   qy8r_sw_dep = qy8r_proj.get_variable('qy8r_sw_dep')
 endif
+# clarion_qy8_render.c loads its mirror library with dlopen(); before
+# glibc 2.34 that lives in a separate libdl.
+qy8r_dl_dep = qy8r_needed ? dependency('dl', required: false) : not_found
 
 libvfio_user_dep = not_found
 if have_system and vfio_user_server_allowed

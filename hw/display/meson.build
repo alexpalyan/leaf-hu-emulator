@@ -17,7 +17,7 @@ system_ss.add(when: 'CONFIG_CLARION_2DG', if_true: files('clarion_2dg.c'))
 system_ss.add(when: 'CONFIG_CLARION_SGX', if_true: files('clarion_sgx.c'))
 if get_option('plugins')
   system_ss.add(when: 'CONFIG_CLARION_QY8', if_true: [
-    files('clarion_qy8_render.c', 'clarion_qy8_render_catalog.c'), qy8r_sw_dep,
+    files('clarion_qy8_render.c', 'clarion_qy8_render_catalog.c'), qy8r_sw_dep, qy8r_dl_dep,
   ])
 endif
 system_ss.add(when: 'CONFIG_IMX6UL_LCDIF', if_true: files('imx6ul_lcdif.c'))
