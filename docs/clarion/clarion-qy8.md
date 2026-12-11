@@ -85,7 +85,7 @@ the same command line is merged with the first.
 | `tcu-netdev` | unset on direct QEMU runs; `tcu` in `qemu-clarion` | QEMU network backend for the built-in modem and PPP adapter |
 | `ignition` | `on` | IGN input; `on` makes the guest see IGN ON, `off` IGN OFF; independent of `tcu` |
 | `gpio-port10` | `on` | synthetic GPIO port 10 input while the built-in TCU is enabled |
-| `car` | `off` | built-in vehicle sub CPU on HSCIF0 (see "Vehicle sub CPU"); startup only |
+| `car` | `on` | built-in vehicle sub CPU on HSCIF0 (see "Vehicle sub CPU"); startup only |
 | `car-soc` | `65` | state of charge in %, 0..100 |
 | `car-range` | `120` | estimated range in km |
 | `car-ready` | `on` | car switched on (READY); IGN follows it |
@@ -394,12 +394,13 @@ on HSCIF0, which the guest opens as `SCI6:`. The link uses the QY7 sub-CPU
 framing (`hw/misc/clarion_scpu.c`): `10 02 | body | 10 03 | BCC`, each frame
 answered with `10 06`.
 
-`car=on` puts that sub CPU and a small car model (`hw/misc/clarion_qy8_car.c`)
-on HSCIF0. The model answers the hello (`23`) with a version block,
-acknowledges the registrations (`41`..) and transmit requests (`51`..), and
-then sends every registered ID it knows at its period on the virtual clock:
-100 ms, or 500 ms for `0x5b3`, `0x5a9`, `0x5e3` and `0x5f9`. A frame waits
-for the guest's `10 06` to the one before, 200 ms at most.
+`car=on`, the default, puts that sub CPU and a small car model
+(`hw/misc/clarion_qy8_car.c`) on HSCIF0. The model answers the hello (`23`)
+with a version block, acknowledges the registrations (`41`..) and transmit
+requests (`51`..), and then sends every registered ID it knows at its period
+on the virtual clock: 100 ms, or 500 ms for `0x5b3`, `0x5a9`, `0x5e3` and
+`0x5f9`. A frame waits for the guest's `10 06` to the one before, 200 ms at
+most.
 
 The `car-*` properties can be changed with `qom-set` while the guest runs;
 the next frame carries the new value. Both firmware families are served

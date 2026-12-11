@@ -3650,6 +3650,7 @@ static void qy8_machine_instance_init(Object *obj)
     s->tcu_chardev = g_strdup("tcu");
     s->tcu_netdev = g_strdup("");
     s->tcu_on = true;
+    s->car_on = true;
     s->tmu_slew_lost_ticks = true;
     object_property_add_str(obj, "tmu-lost-ticks", qy8_tmu_lost_ticks_get,
                             qy8_tmu_lost_ticks_set);
@@ -3761,7 +3762,7 @@ static void qy8_machine_instance_init(Object *obj)
     object_property_add_bool(obj, "car", qy8_car_get, qy8_car_set);
     object_property_set_description(obj, "car",
         "built-in vehicle sub CPU on HSCIF0 (V-CAN: charge, range, gear, "
-        "speed, power), off by default; a chardev on HSCIF0 takes its place");
+        "speed, power), on by default; a chardev on HSCIF0 takes its place");
     s->car = qdev_new(TYPE_CLARION_QY8_CAR);
     object_property_add_child(obj, "car-model", OBJECT(s->car));
     object_unref(OBJECT(s->car));
