@@ -1,5 +1,7 @@
 # See docs/devel/tracing.rst for syntax documentation.
 
+qy8_tmu_tick(uint32_t channel, bool unf, uint64_t pending) "channel %u unf %u pending %"PRIu64
+
 # omap1.c
 omap1_pwl_clocking_scheme(const char *scheme) "omap1 CLKM: clocking scheme set to %s"
 omap1_pwl_backlight(int output) "omap1 PWL: backlight now at %d/256"

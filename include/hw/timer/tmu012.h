@@ -9,6 +9,7 @@
 #ifndef HW_TIMER_TMU012_H
 #define HW_TIMER_TMU012_H
 
+#include <stdbool.h>
 #include "exec/hwaddr.h"
 
 #define TMU012_FEAT_TOCR   (1 << 0)
@@ -17,6 +18,11 @@
 
 void tmu012_init(MemoryRegion *sysmem, hwaddr base,
                  int feat, uint32_t freq,
+                 qemu_irq ch0_irq, qemu_irq ch1_irq,
+                 qemu_irq ch2_irq0, qemu_irq ch2_irq1);
+
+void tmu012_init_with_lost_tick_policy(MemoryRegion *sysmem, hwaddr base,
+                 int feat, uint32_t freq, bool slew_lost_ticks,
                  qemu_irq ch0_irq, qemu_irq ch1_irq,
                  qemu_irq ch2_irq0, qemu_irq ch2_irq1);
 

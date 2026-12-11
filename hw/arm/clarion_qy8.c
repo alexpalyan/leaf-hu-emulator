@@ -30,6 +30,7 @@
 #include "qemu/units.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "trace.h"
 #include "hw/core/boards.h"
 #include "hw/misc/clarion_boards.h"
 #include "hw/core/sysbus.h"
@@ -742,7 +743,10 @@ typedef struct Qy8TmuChan {
     qemu_irq irq;
     uint32_t tcor;
     uint16_t tcr;
+    uint64_t lost_ticks;
+    uint8_t channel;
     bool running;
+    bool slew_lost_ticks;
 } Qy8TmuChan;
 
 typedef struct Qy8Tmu {
@@ -761,6 +765,17 @@ static void qy8_tmu_tick(void *opaque)
 {
     Qy8TmuChan *c = opaque;
 
+    trace_qy8_tmu_tick(c->channel, !!(c->tcr & TCR_UNF), c->lost_ticks);
+    /* Count only timer callbacks whose UNF cannot reach the guest yet. */
+    if ((c->tcr & TCR_UNF) && c->slew_lost_ticks) {
+        if (c->lost_ticks < UINT64_MAX) {
+            c->lost_ticks++;
+        }
+        return;
+    }
+    if (c->tcr & TCR_UNF) {
+        return;
+    }
     c->tcr |= TCR_UNF;
     qy8_tmu_chan_update_irq(c);
 }
@@ -851,7 +866,16 @@ static void qy8_tmu_write(void *opaque, hwaddr addr, uint64_t val,
         }
         if (addr == b + 8) {
             /* Clear UNF by writing zero to this bit. */
-            c->tcr = (val & ~TCR_UNF) | (c->tcr & val & TCR_UNF);
+            if (val & TCR_UNF) {
+                c->tcr = (val & ~TCR_UNF) | (c->tcr & TCR_UNF);
+            } else {
+                c->tcr = val & ~TCR_UNF;
+                qy8_tmu_chan_update_irq(c);
+                if (c->lost_ticks) {
+                    c->lost_ticks--;
+                    c->tcr |= TCR_UNF;
+                }
+            }
             if (c->running) {
                 ptimer_transaction_begin(c->ptimer);
                 ptimer_set_freq(c->ptimer, qy8_tmu_freq(c));
@@ -1849,6 +1873,7 @@ struct Qy8MachineState {
     double gps_course;
     uint32_t speed_kmh;
     double yaw_rate;
+    bool tmu_slew_lost_ticks;
     bool i2c4_on;               /* opt-in bounded R-Car I2C4 model */
     bool i2c4_recorder_on;      /* opt-in I2C4 transaction recorder */
     bool tma460_on;             /* opt-in bounded TMA460 model */
@@ -2617,6 +2642,8 @@ static void qy8_init(MachineState *machine)
         Qy8TmuChan *c = &s->tmu.ch[i];
 
         c->irq = qdev_get_gpio_in(s->gic, QY8_TMU_SPI0 + i);
+        c->channel = i;
+        c->slew_lost_ticks = s->tmu_slew_lost_ticks;
         c->ptimer = ptimer_init(qy8_tmu_tick, c, PTIMER_POLICY_LEGACY);
         c->tcor = 0xffffffff;
     }
@@ -3430,6 +3457,27 @@ static char *qy8_shcore_get(Object *obj, Error **errp)
     return g_strdup(QY8_MACHINE(obj)->shcore_mode);
 }
 
+static char *qy8_tmu_lost_ticks_get(Object *obj, Error **errp)
+{
+    Qy8MachineState *s = QY8_MACHINE(obj);
+
+    return g_strdup(s->tmu_slew_lost_ticks ? "slew" : "discard");
+}
+
+static void qy8_tmu_lost_ticks_set(Object *obj, const char *value,
+                                  Error **errp)
+{
+    Qy8MachineState *s = QY8_MACHINE(obj);
+
+    if (strcmp(value, "slew") && strcmp(value, "discard")) {
+        error_setg(errp,
+                   "invalid tmu-lost-ticks '%s' (expected slew or discard)",
+                   value);
+        return;
+    }
+    s->tmu_slew_lost_ticks = !strcmp(value, "slew");
+}
+
 static void qy8_shcore_set(Object *obj, const char *value, Error **errp)
 {
     Qy8MachineState *s = QY8_MACHINE(obj);
@@ -3475,6 +3523,12 @@ static void qy8_machine_instance_init(Object *obj)
     s->tcu_chardev = g_strdup("tcu");
     s->tcu_netdev = g_strdup("");
     s->tcu_on = true;
+    s->tmu_slew_lost_ticks = true;
+    object_property_add_str(obj, "tmu-lost-ticks", qy8_tmu_lost_ticks_get,
+                            qy8_tmu_lost_ticks_set);
+    object_property_set_description(obj, "tmu-lost-ticks",
+        "TMU overflow policy: replay coalesced overflows (slew, default) "
+        "or discard");
     object_property_add_bool(obj, "tcu", qy8_tcu_get, qy8_tcu_set);
     object_property_set_description(obj, "tcu",
         "attach the Sierra CDC ACM TCU modem (default on)");
