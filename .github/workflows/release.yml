@@ -98,9 +98,73 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  # The ubuntu-24.04 package needs glibc 2.39. This one is built in an
+  # Ubuntu 18.04 container and runs on glibc 2.27 and newer. Its SDL has
+  # no Wayland or OpenGL ES backend, so the main package stays for newer
+  # systems. The build runs through `docker run` rather than a job
+  # `container:`, because the actions themselves (Node) do not start on
+  # glibc 2.27.
+  package-glibc227:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the toolchain image
+        uses: docker/build-push-action@v6
+        with:
+          context: scripts/clarion/glibc227
+          tags: qemu-clarion-glibc227
+          load: true
+          cache-from: type=gha,scope=glibc227
+          cache-to: type=gha,scope=glibc227,mode=max
+
+      - name: Build and package
+        id: pkg
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=$GITHUB_REF_NAME
+          else
+            tag=dev-$(git rev-parse --short HEAD)
+          fi
+          docker run --rm -v "$PWD:/src" qemu-clarion-glibc227 \
+              scripts/clarion/glibc227/build.sh dist "$tag"
+          archive=$(ls dist/*-glibc2.27-linux-x86_64.tar.gz)
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test on Ubuntu 18.04 and 20.04
+        run: |
+          for distro in ubuntu:18.04 ubuntu:20.04; do
+            echo "== $distro"
+            docker run --rm -v "$PWD/${{ steps.pkg.outputs.archive }}:/pkg.tar.gz:ro" \
+                "$distro" bash -ec '
+              mkdir /t && tar -C /t -xzf /pkg.tar.gz && cd /t/qemu-clarion-*
+              ./qemu-clarion 2>&1 | grep -i usage
+              ./qemu-clarion --help 2>&1 | grep -- --identify
+              libexec/qemu-img --version
+              libexec/qemu-system-arm -M help | grep clarion
+              libexec/qemu-system-sh4 -M help | grep clarion
+              for f in qemu-clarion libexec/* lib/*.so*; do
+                if ldd "$f" | grep "not found"; then
+                  echo "^ unresolved in $f"
+                  exit 1
+                fi
+              done'
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Linux-glibc2.27-package
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   release:
-    if: github.ref_type == 'tag'
-    needs: package
+    # A failed glibc 2.27 build must not hold back the main packages.
+    if: github.ref_type == 'tag' && !cancelled() && needs.package.result == 'success'
+    needs: [package, package-glibc227]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

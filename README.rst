@@ -50,7 +50,10 @@ Every tagged release (``v*``) on the GitHub Releases page carries ready-made
 archives, ``qemu-clarion-<tag>-<os>-<arch>.tar.gz``, for macOS (arm64) and
 Linux (x86_64). Each one holds the launcher, both emulation engines
 (``libexec/``) and all the shared libraries they need (``lib/``), so nothing
-else has to be installed.
+else has to be installed. The regular Linux archive needs glibc 2.39
+(Ubuntu 24.04 or newer). For older systems, down to Ubuntu 18.04 (glibc
+2.27), use ``qemu-clarion-<tag>-glibc2.27-linux-x86_64.tar.gz``; its SDL
+window has no native Wayland backend and runs through XWayland there.
 
 .. code-block:: shell
 
