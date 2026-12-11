@@ -25,8 +25,9 @@ archive=$(scripts/clarion/package.sh -b build-glibc227 -o "$out" "$tag-glibc$max
 # The newest glibc symbol version anything in the package requires.
 chk=$(mktemp -d)
 tar -C "$chk" -xzf "$archive"
-need=$(find "$chk" -type f \( -name '*.so*' -o -perm -u+x \) \
-           -exec objdump -T {} + 2> /dev/null |
+# objdump fails on the scripts in the package, which are not ELF files.
+need=$( { find "$chk" -type f \( -name '*.so*' -o -perm -u+x \) \
+              -exec objdump -T {} + 2> /dev/null || true; } |
        grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
 rm -rf "$chk"
 echo "$archive requires $need" >&2
