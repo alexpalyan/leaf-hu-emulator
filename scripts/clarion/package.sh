@@ -131,9 +131,19 @@ bundle_macos() {
 }
 
 bundle_linux() {
-    local file dep base
+    local file dep base missing
     local -a libs=()
     local seen=" "
+    # A library ldd cannot resolve would be left out silently and the
+    # package would not start, so stop here instead.
+    missing=$(for file in "${binaries[@]}"; do
+        ldd "$file" | awk -v f="$file" '/not found/ {print f ": " $1}'
+    done)
+    if [ -n "$missing" ]; then
+        echo "unresolved shared libraries:" >&2
+        echo "$missing" >&2
+        exit 1
+    fi
     # Never ship the C runtime: it must match the host kernel and loader.
     local skip='^(linux-vdso|ld-linux.*|libc|libm|libpthread|libdl|librt|libutil|libresolv|libnss_.*|libanl)\.so'
 
