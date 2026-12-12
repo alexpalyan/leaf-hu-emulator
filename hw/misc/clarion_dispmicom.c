@@ -73,22 +73,33 @@
 #define ACK     0x06
 #define NAK     0x15
 
-#define DISP_MAX_DATA       64
-#define DISP_ACK_TIMEOUT_NS (500 * 1000 * 1000)
-#define DISP_ACK_RETRIES    3
+#define DISP_MAX_DATA           64
+#define DISP_KEY_ACK_TIMEOUT_NS (500 * 1000 * 1000)
+#define DISP_KEY_ACK_RETRIES    3
+/*
+ * From QY7 lcddrv.dll LinkWatchTimerThread (0x03cf81d4..0x03cf81e6):
+ * 60 ms ACK timeout for standard commands (400 ms only for 0x7c).
+ * Hardware logs (hw-qy7-6) show unacknowledged panel frames repeat once.
+ */
+#define DISP_QY7_ACK_TIMEOUT_NS (60 * 1000 * 1000)
+#define DISP_QY7_ACK_RETRIES    1
 
 typedef struct DispFrame {
     GByteArray *bytes;
     bool wait_ack;
+    uint8_t cmd;
+    unsigned max_retries;
+    int64_t ack_timeout_ns;
 } DispFrame;
 
 /* Command codes decoded from lcddrv.dll. */
 #define CMD_INFO_REQ        0x23    /* HU -> panel: information request */
 #define CMD_INFO_RSP        0x24    /* panel -> HU: version/UnitID/PartNum */
 #define CMD_LINK_UP         0x25    /* HU -> panel: link up */
-#define CMD_READY           0x40    /* panel -> HU: ready; guest signals 129 */
+#define CMD_READY           0x40    /* panel -> HU: QY8 ready */
 #define CMD_SETTINGS        0x42
 #define CMD_REPORT          0x43
+#define CMD_INTERNAL_STS    0x70    /* QY7 panel -> HU: internal status */
 #define CMD_KEEPALIVE       0x71
 #define CMD_TOUCH           0x51
 #define CMD_PANEL_KEY       0x34
@@ -109,12 +120,12 @@ typedef struct DispFrame {
 #define DISP_FILL_NS        (1 * 1000 * 1000)
 
 /*
- * SYNTHETIC values for frame 0x24 fields. The guest does not validate them;
- * it only prints them. These values make the model identifiable in logs:
- * Version 0x01, UnitID 0x01, PartNum "QEMUDISP001" (11 ASCII bytes, matching
- * print format @0xEF7141F8), followed by a twelfth byte that the guest copies
- * but never reads: 0x00.
+ * QY7 hardware panel identity observed on SCIF3 (hw-qy7-6):
+ * Version 0x30 ('0'), UnitID 0x73 ('s'), PartNum "470-2754-05\0".
  */
+#define QY7_DISP_VERSION    0x30
+#define QY7_DISP_UNIT_ID    0x73
+static const char qy7_disp_partnum[12] = "470-2754-05";
 #define DISP_VERSION        0x01
 #define DISP_UNIT_ID        0x01
 static const char disp_partnum[11] = "QEMUDISP001";
@@ -238,6 +249,25 @@ static void disp_queue_key(ClarionDispMicomState *s, const uint8_t *data,
 
     frame->bytes = disp_build(data, len);
     frame->wait_ack = true;
+    frame->cmd = len ? data[0] : 0;
+    frame->max_retries = DISP_KEY_ACK_RETRIES;
+    frame->ack_timeout_ns = DISP_KEY_ACK_TIMEOUT_NS;
+    g_queue_push_tail(s->frames, frame);
+    if (!s->cur && !s->awaiting_ack) {
+        disp_arm(s, DISP_FILL_NS);
+    }
+}
+
+static void disp_queue_qy7(ClarionDispMicomState *s, const uint8_t *data,
+                           unsigned len)
+{
+    DispFrame *frame = g_new0(DispFrame, 1);
+
+    frame->bytes = disp_build(data, len);
+    frame->wait_ack = true;
+    frame->cmd = len ? data[0] : 0;
+    frame->max_retries = DISP_QY7_ACK_RETRIES;
+    frame->ack_timeout_ns = DISP_QY7_ACK_TIMEOUT_NS;
     g_queue_push_tail(s->frames, frame);
     if (!s->cur && !s->awaiting_ack) {
         disp_arm(s, DISP_FILL_NS);
@@ -267,7 +297,10 @@ static void disp_tx_expire(void *opaque)
 
     if (!s->cur) {
         if (s->awaiting_ack) {
-            if (s->ack_retries >= DISP_ACK_RETRIES) {
+            if (s->ack_retries >= s->awaiting_ack->max_retries) {
+                trace_clarion_dispmicom_ack_status(
+                    qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
+                    s->awaiting_ack->cmd, "timeout", s->ack_retries);
                 trace_clarion_dispmicom_key_ack_timeout(s->ack_retries);
                 disp_frame_free(s->awaiting_ack);
                 s->awaiting_ack = NULL;
@@ -281,6 +314,9 @@ static void disp_tx_expire(void *opaque)
             s->awaiting_ack = NULL;
             s->cur_off = 0;
             s->ack_retries++;
+            trace_clarion_dispmicom_ack_status(
+                qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
+                s->cur->cmd, "retry", s->ack_retries);
             trace_clarion_dispmicom_key_ack_retry(s->ack_retries);
         } else {
             s->cur = g_queue_pop_head(s->frames);
@@ -320,7 +356,7 @@ static void disp_tx_expire(void *opaque)
             s->awaiting_ack = s->cur;
             s->cur = NULL;
             s->cur_off = 0;
-            disp_arm(s, DISP_ACK_TIMEOUT_NS);
+            disp_arm(s, s->awaiting_ack->ack_timeout_ns);
             return;
         }
         disp_frame_free(s->cur);
@@ -341,6 +377,9 @@ static void disp_guest_ack(ClarionDispMicomState *s, uint8_t code)
     }
     timer_del(s->tx);
     if (code == ACK) {
+        trace_clarion_dispmicom_ack_status(
+            qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
+            s->awaiting_ack->cmd, "accepted", s->ack_retries);
         trace_clarion_dispmicom_key_ack_accepted(s->ack_retries);
         disp_frame_free(s->awaiting_ack);
         s->awaiting_ack = NULL;
@@ -349,8 +388,11 @@ static void disp_guest_ack(ClarionDispMicomState *s, uint8_t code)
             disp_arm(s, DISP_GAP_NS);
         }
     } else {
+        trace_clarion_dispmicom_ack_status(
+            qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL),
+            s->awaiting_ack->cmd, "nak", s->ack_retries);
         trace_clarion_dispmicom_key_nak(s->ack_retries);
-        if (s->ack_retries >= DISP_ACK_RETRIES) {
+        if (s->ack_retries >= s->awaiting_ack->max_retries) {
             disp_frame_free(s->awaiting_ack);
             s->awaiting_ack = NULL;
             s->ack_retries = 0;
@@ -374,11 +416,18 @@ static void disp_send_info(ClarionDispMicomState *s)
     uint8_t data[3 + 12];
 
     data[0] = CMD_INFO_RSP;
-    data[1] = DISP_VERSION;
-    data[2] = DISP_UNIT_ID;
-    memcpy(&data[3], disp_partnum, sizeof(disp_partnum));
-    data[3 + sizeof(disp_partnum)] = 0x00;  /* guest copies but never reads */
-    disp_queue(s, data, sizeof(data));
+    if (s->key_input) {
+        data[1] = QY7_DISP_VERSION;
+        data[2] = QY7_DISP_UNIT_ID;
+        memcpy(&data[3], qy7_disp_partnum, sizeof(qy7_disp_partnum));
+        disp_queue_qy7(s, data, sizeof(data));
+    } else {
+        data[1] = DISP_VERSION;
+        data[2] = DISP_UNIT_ID;
+        memcpy(&data[3], disp_partnum, sizeof(disp_partnum));
+        data[3 + sizeof(disp_partnum)] = 0x00;
+        disp_queue(s, data, sizeof(data));
+    }
 }
 
 static void disp_frame(ClarionDispMicomState *s)
@@ -403,32 +452,35 @@ static void disp_frame(ClarionDispMicomState *s)
 
     case CMD_LINK_UP:
         s->linked = true;
-        disp_queue(s, (const uint8_t[]){ CMD_READY }, 1);
+        if (s->key_input) {
+            disp_queue_qy7(s, (const uint8_t[]){ CMD_INTERNAL_STS, 0x31 }, 2);
+        } else {
+            disp_queue(s, (const uint8_t[]){ CMD_READY }, 1);
+        }
         break;
 
     case CMD_KEEPALIVE:
-        /*
-         * Keepalive completion: SH4 handler 0x03cf6874 and ARM handler
-         * 0xef718764 clear the outstanding flag and cancel timer 2.
-         * Neither handler reads a payload byte.
-         */
-        disp_queue(s, (const uint8_t[]){ CMD_KEEPALIVE }, 1);
+        if (s->key_input) {
+            disp_queue_qy7(s, (const uint8_t[]){ CMD_KEEPALIVE }, 1);
+        } else {
+            disp_queue(s, (const uint8_t[]){ CMD_KEEPALIVE }, 1);
+        }
         break;
 
     case CMD_SETTINGS:
-        /*
-         * SH4 handler 0x03cf677c accepts ready 0x42 in link state 1,
-         * reads no payload, and queues the 0x43 settings report.
-         */
-        disp_queue(s, (const uint8_t[]){ CMD_SETTINGS }, 1);
+        if (s->key_input) {
+            disp_queue_qy7(s, s->body, s->body_len);
+        } else {
+            disp_queue(s, (const uint8_t[]){ CMD_SETTINGS }, 1);
+        }
         break;
 
     case CMD_REPORT:
-        /*
-         * SH4 handler 0x03cf679e changes link state 1 to 2. It logs
-         * the previously saved panel identity, not a response payload.
-         */
-        disp_queue(s, (const uint8_t[]){ CMD_REPORT }, 1);
+        if (s->key_input) {
+            disp_queue_qy7(s, s->body, s->body_len);
+        } else {
+            disp_queue(s, (const uint8_t[]){ CMD_REPORT }, 1);
+        }
         break;
 
     default:
