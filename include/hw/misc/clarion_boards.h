@@ -30,6 +30,14 @@ typedef struct ClarionSeries {
      * timer with a correction computed a few hundred instructions earlier;
      * with host-clock virtual time that gap is unbounded and the guest can
      * sleep forever, so its virtual time follows instructions.
+     *
+     * With sleep=on, QY7's WinCE idle path arms TMU0 as a one-shot. Measured
+     * on QY7221NL, late host wakeups (p90 34 ms, max 157 ms) are not reflected
+     * in the guest clock, which falls behind virtual time by about half.
+     * PROVEN: the wakeup lateness and clock difference were measured.
+     * INFERENCE: WinCE's idle accounting omits elapsed time after the TMU0
+     * deadline. The sleep=off default keeps the guest clock aligned with
+     * virtual time.
      */
     const char *icount;
     /* NOR offset of the kernel build string (QY7: NK1, QY8: NK2). */
@@ -38,7 +46,7 @@ typedef struct ClarionSeries {
 } ClarionSeries;
 
 static const ClarionSeries clarion_series[] = {
-    { "QY7", "sh4", "clarion-qy7", 1, "shift=2", 0x40020,
+    { "QY7", "sh4", "clarion-qy7", 1, "shift=2,sleep=off", 0x40020,
       CLARION_QY7_DEFAULT_DIPSW },
     { "QY8", "arm", "clarion-qy8", 1, NULL, 0xac0016,
       CLARION_QY8_DEFAULT_DIPSW },
