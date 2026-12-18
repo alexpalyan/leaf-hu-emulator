@@ -132,9 +132,10 @@ What the launcher sets up unless you override it:
   ``-nographic`` turns this off;
 * on macOS, a visible mouse pointer over the window
   (``-display cocoa,show-cursor=on``); a click is a touch;
-* for QY7221NL, ``-icount shift=2``. That kernel reprograms its tick timer
-  in a way that does not survive host-clock timing; pass your own
-  ``-icount`` to change it.
+* for QY7221NL, ``-icount shift=2,sleep=off``. WinCE's idle-time TMU0
+  wakeups can be late with ``sleep=on``, and the guest clock does not account
+  for the elapsed time. Pass your own ``-icount`` to override this default;
+  for example, ``-icount shift=2,sleep=on`` opts back into sleeping.
 
 The QY8 screen is not immediate: the consent screen appears after roughly
 45 to 100 seconds, depending on the host.
