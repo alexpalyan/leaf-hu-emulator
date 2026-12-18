@@ -146,6 +146,60 @@ typedef struct QY7DispSink {
     ClarionScif *scif;
 } QY7DispSink;
 
+/*
+ * SSI audio block (wavessi1/2.dll "SSI_Init, g_pSSI_TX_RegBase"): three
+ * channels 0x10000 apart (SSICR +0, SSISR +4, SSITDR +8), used through the
+ * area-7 alias 0x1fe00000. Observed guest use (EU 2011 ROM A): SSICR =
+ * 0x1c09c033 to play (EN, transmit, DMEN, 16-bit words) with HPB-DMAC
+ * channel 12 (SSI1) or 13 (SSI2) writing SSITDR, then 0x0009c03a (EN off)
+ * and a poll of SSISR until the unit is idle. SSISR therefore reads as
+ * idle with data and idle requests pending (IDST, DIRQ, IIRQ), never with
+ * under/overrun. The PCM itself is taken from the DMA channels
+ * (clarion-hpbdma pcm-dump); SSITDR writes are dropped here.
+ */
+#define QY7_SSI_SIZE    0x30000
+#define QY7_SSISR_IDLE  (BIT(25) | BIT(24) | BIT(0))
+
+static uint32_t qy7_ssi_regs[3][16];
+
+static uint64_t qy7_ssi_read(void *opaque, hwaddr addr, unsigned size)
+{
+    unsigned ch = addr >> 16, reg = (addr & 0xffff) >> 2;
+
+    if (ch > 2 || reg >= 16) {
+        return 0;
+    }
+    if (reg == 1) {
+        return qy7_ssi_regs[ch][1] | QY7_SSISR_IDLE;
+    }
+    return qy7_ssi_regs[ch][reg];
+}
+
+static void qy7_ssi_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+{
+    unsigned ch = addr >> 16, reg = (addr & 0xffff) >> 2;
+
+    if (ch > 2 || reg >= 16 || reg == 2) {
+        return;                         /* SSITDR: PCM comes from the DMA */
+    }
+    if (reg == 0 && qy7_ssi_regs[ch][0] != val) {
+        qemu_log_mask(LOG_UNIMP, "qy7.ssi%u: SSICR 0x%08" PRIx64 "\n",
+                      ch, val);
+    }
+    if (reg == 1) {
+        val = 0;                        /* status bits: write-1-to-clear */
+    }
+    qy7_ssi_regs[ch][reg] = val;
+}
+
+static const MemoryRegionOps qy7_ssi_ops = {
+    .read = qy7_ssi_read,
+    .write = qy7_ssi_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static void qy7_mcan_inject(void *opaque, uint16_t id, const uint8_t *data,
                             unsigned len);
 static char *qy7_gps_lat_get(Object *obj, Error **errp);
@@ -1239,6 +1293,18 @@ static void qy7_init(MachineState *machine)
         }
     }
     create_unimplemented_device("qy7.pfc", 0xfffc0000, 0x10000);
+    /* SSI audio block, see qy7_ssi_read() */
+    {
+        MemoryRegion *ssi = g_new0(MemoryRegion, 1);
+        MemoryRegion *ssi_a7 = g_new0(MemoryRegion, 1);
+
+        memory_region_init_io(ssi, NULL, &qy7_ssi_ops, NULL, "qy7.ssi",
+                              QY7_SSI_SIZE);
+        memory_region_add_subregion(sysmem, 0xffe00000, ssi);
+        memory_region_init_alias(ssi_a7, NULL, "qy7.ssi-a7", ssi, 0,
+                                 QY7_SSI_SIZE);
+        memory_region_add_subregion(sysmem, 0x1fe00000, ssi_a7);
+    }
     create_unimplemented_device("qy7.intc", 0xffd00000, 0x1000);
     create_unimplemented_device("qy7.intc-usermask", 0xffd30000, 0x1000);
     create_unimplemented_device("qy7.intc2", 0xffd40000, 0x1000);

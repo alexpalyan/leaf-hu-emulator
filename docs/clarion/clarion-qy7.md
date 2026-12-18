@@ -158,6 +158,33 @@ expected direction. In the diagnostic menu with DIPSW=4, Sensor info shows
 `Vgps` and `Dgps`; these are the GPS speed and Navi-converted course values.
 
 
+## Guidance voice (SSI audio)
+
+`wavessi1.dll` and `wavessi2.dll` drive two SSI channels at `0xffe10000`
+and `0xffe20000` (area-7 alias `0x1fe00000`, registers SSICR `+0`, SSISR
+`+4`, SSITDR `+8`). To play, the driver writes SSICR `0x1c09c033`, lets
+HPB-DMAC channel 12 (SSI1) or 13 (SSI2) feed SSITDR from a double buffer
+(DCR `0x00051222`: CT, DIP, 32-bit, module destination), then writes
+`0x0009c03a` and polls SSISR until the unit is idle. Without a model of
+SSISR the poll never ends and the voice locks up (`ERR_MDL_WAVEDEV`).
+
+The machine models SSISR as idle and reads each DMA plane at the playing
+rate (256 frames per tick on the virtual clock), so the guest refills the
+other plane in time. Each 32-bit word is one stereo frame of two 16-bit
+samples (the guest writes the same mono sample twice). Record it with:
+
+```sh
+./build/qemu-clarion ... -global clarion-hpbdma.pcm-dump=/tmp/voice
+# -> /tmp/voice.ch12.pcm (raw s16le stereo), optional pcm-rate=22050
+sox -t raw -r 22050 -e signed -b 16 -c 2 /tmp/voice.ch12.pcm voice.wav
+```
+
+22050 Hz is the rate of the text-to-speech archives (`T??00000.TTS`).
+Checked on an EU 2011 card: driving `a4` east of Wroclaw with a route
+recorded 9 s of English guidance ("... guidance to your destination ...
+in about two kilometers ..."); the guidance-volume `+` key plays a 0.5 s
+sample.
+
 ## Front-panel keys
 
 QEMU key-down and key-up events become command `0x34` frames. The high bit in

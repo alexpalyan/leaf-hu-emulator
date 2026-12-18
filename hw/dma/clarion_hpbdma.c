@@ -56,6 +56,7 @@
 #include "qom/object.h"
 #include "trace.h"
 #include "hw/core/cpu.h"
+#include "qemu/timer.h"
 
 /* --- channel registers (offsets from rcar-hpbdma.c) -------------------- */
 
@@ -159,6 +160,25 @@ struct ClarionHpbDmaState {
     unsigned n_module;
     bool servicing;                     /* re-entry guard */
     bool qy7_mode;
+    /*
+     * QY7 audio: WaveSSI1 plays on channel 12 and WaveSSI2 on channel 13
+     * (registry PLAY_CH, EXP M8.H46). With pcm-dump set, every unit the
+     * guest sends to the SSI side of those channels is appended to
+     * <pcm-dump>.ch12.pcm / .ch13.pcm as raw bytes, so the speech output can
+     * be turned into a WAV file afterwards.
+     */
+    char *pcm_dump;
+    FILE *pcm_file[2];
+    uint64_t pcm_bytes[2];
+    /*
+     * The SSI consumes one 32-bit word per audio frame, so a plane on
+     * channel 12/13 is moved at once and completes after its playing time
+     * (pcm-rate frames per second, virtual clock). Without this pacing the
+     * double-buffered (CT|DIP) stream would stop after the first plane.
+     */
+    uint32_t pcm_rate;
+    QEMUTimer *audio_timer[2];
+    bool audio_busy[2];
     /* channels already reported, so a log line comes once per channel */
     uint64_t port_widths_logged;
     uint64_t no_binding_logged;
@@ -347,6 +367,35 @@ static hwaddr hpb_dma_addr(ClarionHpbDmaState *s, hwaddr addr)
     return addr;
 }
 
+static void hpb_pcm_dump(ClarionHpbDmaState *s, int ch, const uint8_t *buf,
+                         unsigned n)
+{
+    int i = ch - 12;
+
+    if (!s->pcm_dump || !s->pcm_dump[0]) {
+        return;
+    }
+    if (!s->pcm_file[i]) {
+        g_autofree char *path = g_strdup_printf("%s.ch%d.pcm", s->pcm_dump, ch);
+
+        s->pcm_file[i] = fopen(path, "ab");
+        if (!s->pcm_file[i]) {
+            qemu_log_mask(LOG_UNIMP, "clarion-hpbdma: cannot open %s\n", path);
+            g_free(s->pcm_dump);
+            s->pcm_dump = NULL;
+            return;
+        }
+        qemu_log_mask(LOG_UNIMP, "clarion-hpbdma: channel %d PCM -> %s "
+                      "(DCR 0x%08x)\n", ch, path, s->ch[ch].dcr);
+    }
+    if (fwrite(buf, 1, n, s->pcm_file[i]) == n) {
+        s->pcm_bytes[i] += n;
+    }
+    if ((s->pcm_bytes[i] & 0xffff) < n) {
+        fflush(s->pcm_file[i]);
+    }
+}
+
 /*
  * Transfer one unit. The side marked MDL is the peripheral module, whose
  * address does not advance; the other side is incremented.
@@ -391,6 +440,10 @@ static void hpb_move_one(ClarionHpbDmaState *s, int ch)
 
         address_space_read(&address_space_memory, hpb_dma_addr(s, read_addr),
                            MEMTXATTRS_UNSPECIFIED, buf + offset, unit);
+    }
+    if (s->qy7_mode && (ch == 12 || ch == 13) && (c->dcr & DCR_DMDL) &&
+        !(c->dcr & DCR_SMDL)) {
+        hpb_pcm_dump(s, ch, buf, bytes);
     }
     address_space_write(&address_space_memory, hpb_dma_addr(s, dst),
                         MEMTXATTRS_UNSPECIFIED, buf, bytes);
@@ -589,6 +642,72 @@ void clarion_hpbdma_module_poke(DeviceState *dev, hwaddr periph_addr)
     hpb_service_module(CLARION_HPBDMA(dev), periph_addr);
 }
 
+static bool hpb_is_audio(ClarionHpbDmaState *s, int ch)
+{
+    uint32_t dcr = s->ch[ch].dcr;
+
+    return s->qy7_mode && (ch == 12 || ch == 13) && (dcr & DCR_DMDL) &&
+           !(dcr & DCR_SMDL);
+}
+
+#define HPB_AUDIO_CHUNK 256                 /* frames moved per tick */
+
+/* Schedule the next chunk of the loaded plane at the playing rate. */
+static void hpb_audio_run(ClarionHpbDmaState *s, int ch)
+{
+    uint32_t rate = s->pcm_rate ? s->pcm_rate : 22050;
+    unsigned unit = hpb_unit(s, ch);
+    uint64_t frames = MIN(s->ch[ch].left, HPB_AUDIO_CHUNK) * (uint64_t)unit / 4;
+
+    s->audio_busy[ch - 12] = true;
+    timer_mod(s->audio_timer[ch - 12],
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              MAX(frames, 1) * NANOSECONDS_PER_SECOND / rate);
+}
+
+/*
+ * Like the hardware, read the plane while it plays: one chunk per tick, so
+ * the guest can refill a plane the moment its interrupt arrives.
+ */
+static void hpb_audio_tick(ClarionHpbDmaState *s, int ch)
+{
+    ClarionHpbChan *c = &s->ch[ch];
+    unsigned n;
+
+    s->audio_busy[ch - 12] = false;
+    if (!c->active) {
+        return;
+    }
+    for (n = 0; n < HPB_AUDIO_CHUNK && c->left; n++) {
+        hpb_move_one(s, ch);
+    }
+    if (c->left) {
+        hpb_audio_run(s, ch);
+        return;
+    }
+    hpb_chan_complete(s, ch);
+    if (!(c->dcr & DCR_CT)) {
+        c->active = false;
+        c->dstsr &= ~DSTSR_DMSTS;
+        return;
+    }
+    if (c->next_requested) {
+        c->next_requested = false;
+        hpb_chan_load_plane(s, ch, (c->dcr & DCR_DIP) ? c->plane ^ 1 : 0);
+        hpb_audio_run(s, ch);
+    }
+}
+
+static void hpb_audio_tick12(void *opaque)
+{
+    hpb_audio_tick(opaque, 12);
+}
+
+static void hpb_audio_tick13(void *opaque)
+{
+    hpb_audio_tick(opaque, 13);
+}
+
 static void hpb_chan_start(ClarionHpbDmaState *s, int ch, bool next)
 {
     ClarionHpbChan *c = &s->ch[ch];
@@ -623,6 +742,11 @@ static void hpb_chan_start(ClarionHpbDmaState *s, int ch, bool next)
     if ((c->dcr & DCR_SMDL) && (c->dcr & DCR_DMDL)) {
         qemu_log_mask(LOG_UNIMP, "clarion-hpbdma: channel %d module-to-module "
                       "transfer has no source\n", ch);
+        return;
+    }
+
+    if (hpb_is_audio(s, ch)) {
+        hpb_audio_run(s, ch);
         return;
     }
 
@@ -876,7 +1000,14 @@ static void hpb_chan_write(void *opaque, hwaddr addr, uint64_t val,
 
             c->next_requested = true;
             /* DNXT arms the next plane; switch only when the set is empty. */
-            if (c->active && !c->left) {
+            if (hpb_is_audio(s, ch)) {
+                if (c->active && !c->left && !s->audio_busy[ch - 12]) {
+                    c->next_requested = false;
+                    hpb_chan_load_plane(s, ch,
+                                        (c->dcr & DCR_DIP) ? c->plane ^ 1 : 0);
+                    hpb_audio_run(s, ch);
+                }
+            } else if (c->active && !c->left) {
                 c->next_requested = false;
                 hpb_chan_load_plane(s, ch,
                                     (c->dcr & DCR_DIP) ? c->plane ^ 1 : 0);
@@ -1016,6 +1147,8 @@ static void clarion_hpbdma_realize(DeviceState *dev, Error **errp)
     for (i = 0; i < CLARION_HPBDMA_NUM_IRQ; i++) {
         sysbus_init_irq(sbd, &s->irq[i]);
     }
+    s->audio_timer[0] = timer_new_ns(QEMU_CLOCK_VIRTUAL, hpb_audio_tick12, s);
+    s->audio_timer[1] = timer_new_ns(QEMU_CLOCK_VIRTUAL, hpb_audio_tick13, s);
 }
 
 static void clarion_hpbdma_class_init(ObjectClass *klass, const void *data)
@@ -1024,6 +1157,8 @@ static void clarion_hpbdma_class_init(ObjectClass *klass, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(klass);
     static const Property props[] = {
         DEFINE_PROP_BOOL("qy7-mode", ClarionHpbDmaState, qy7_mode, false),
+        DEFINE_PROP_STRING("pcm-dump", ClarionHpbDmaState, pcm_dump),
+        DEFINE_PROP_UINT32("pcm-rate", ClarionHpbDmaState, pcm_rate, 22050),
     };
 
     dc->realize = clarion_hpbdma_realize;
