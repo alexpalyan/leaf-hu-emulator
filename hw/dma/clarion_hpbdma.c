@@ -125,6 +125,7 @@ typedef struct ClarionHpbChan {
     uint32_t dsasr, ddasr, dtcsr;
     uint32_t dptr, dcr, dstsr;
     uint32_t left;                      /* remaining transfer units */
+    uint32_t hash;                      /* FNV-1a of the units moved */
     unsigned plane;                     /* current plane */
     bool next_requested;                /* DNXT: next plane requested */
     bool active;
@@ -278,6 +279,8 @@ static void hpb_chan_complete(ClarionHpbDmaState *s, int ch)
  *                     0xffe4c000 + 0x30. The guest also sets ASYNCRSTR bit 1
  *                     (ASRST21) and ASYNCMDR ASMD21=MULTI, the bits Linux
  *                     labels "SDHI0".
+ *   31      HPBIF3  - setup-r8a7778.c lists HPBIF3 (0xffda3000) and SSI3 on
+ *                     channel 31; the guest writes DDAR = 0xFFDA3000.
  *   14, 15  USB function - setup-r8a7778.c only; this firmware does not use
  *                     them, so these entries are not verified by a live guest.
  *
@@ -296,6 +299,7 @@ static const hwaddr hpb_chan_module[CLARION_HPBDMA_NUM_CHAN] = {
     [17] = 0xFFE4800C,      /* HSCIF0 HSTDR   - guest                    */
     [21] = 0xFFE4C030,      /* SDHI0  SD_BUF0 - Linux + guest ASYNCMDR   */
     [22] = 0xFFE4C030,      /* SDHI0  SD_BUF0 — Linux                   */
+    [31] = 0xFFDA3000,      /* HPBIF3 data    - Linux + guest            */
 };
 
 /*
@@ -319,6 +323,10 @@ static hwaddr hpb_module_addr(ClarionHpbDmaState *s, int ch)
     /* QY7 SDHI0 uses HPB channel 8 in WinCE and channel 9 in EH12. */
     if (s->qy7_mode && (ch == 8 || ch == 9)) {
         return 0xffe4c030;
+    }
+    /* The HPBIF3 row is a QY8 finding; QY7 keeps its old lookup. */
+    if (s->qy7_mode && ch == 31) {
+        return HPB_NO_MODULE;
     }
     return hpb_chan_module[ch];
 }
@@ -394,6 +402,9 @@ static void hpb_move_one(ClarionHpbDmaState *s, int ch)
     }
     address_space_write(&address_space_memory, hpb_dma_addr(s, dst),
                         MEMTXATTRS_UNSPECIFIED, buf, bytes);
+    for (unsigned k = 0; k < bytes; k++) {
+        c->hash = (c->hash ^ buf[k]) * 16777619u;
+    }
 
     if (!(c->dcr & DCR_SMDL)) {
         c->dsasr += bytes;
@@ -409,11 +420,14 @@ static void hpb_chan_load_plane(ClarionHpbDmaState *s, int ch, unsigned plane)
 {
     ClarionHpbChan *c = &s->ch[ch];
 
+    trace_clarion_hpbdma_load_plane(ch, plane, c->tcr[plane],
+                                    c->next_requested);
     c->plane = plane;
     c->dsasr = c->sar[plane];
     c->ddasr = c->dar[plane];
     c->left = c->tcr[plane];
     c->dtcsr = c->left;
+    c->hash = 2166136261u;
 }
 
 /*
@@ -424,6 +438,8 @@ static void hpb_chan_finish(ClarionHpbDmaState *s, int ch)
 {
     ClarionHpbChan *c = &s->ch[ch];
 
+    trace_clarion_hpbdma_block(ch, c->plane, c->sar[c->plane],
+                               c->tcr[c->plane], c->hash);
     hpb_chan_complete(s, ch);
     if (c->dcr & DCR_CT) {
         /*
@@ -589,6 +605,34 @@ void clarion_hpbdma_module_poke(DeviceState *dev, hwaddr periph_addr)
     hpb_service_module(CLARION_HPBDMA(dev), periph_addr);
 }
 
+/*
+ * DQEND and DMSTP. The WinCE sound driver writes both at the interrupt for
+ * the last full buffer, when its short last buffer is already queued and has
+ * just started. Dropping that buffer cut the end of every prompt. So a paced
+ * playback channel first hands the sink what is in flight or queued, at
+ * once, and raises the interrupts. It does not wait for the pace: the
+ * driver may reset the channel right after. Other channels just stop.
+ */
+static void hpb_chan_stop(ClarionHpbDmaState *s, int ch)
+{
+    ClarionHpbChan *c = &s->ch[ch];
+    bool paced = !s->qy7_mode && (c->dcr & DCR_DMDL) &&
+                 !(c->dcr & DCR_SMDL) &&
+                 hpb_module_find(s, hpb_module_addr(s, ch));
+
+    trace_clarion_hpbdma_stop(ch, c->active, c->plane, c->left,
+                              c->next_requested, paced);
+    while (paced && c->active && c->left) {
+        while (c->left) {
+            hpb_move_one(s, ch);
+        }
+        /* Loads the queued plane, if there is one. */
+        hpb_chan_finish(s, ch);
+    }
+    c->active = false;
+    c->next_requested = false;
+}
+
 static void hpb_chan_start(ClarionHpbDmaState *s, int ch, bool next)
 {
     ClarionHpbChan *c = &s->ch[ch];
@@ -601,6 +645,16 @@ static void hpb_chan_start(ClarionHpbDmaState *s, int ch, bool next)
     }
     if ((c->dcr & DCR_DIP) && next) {
         plane = c->plane ^ 1;
+    }
+    /*
+     * A paced playback ring starts on plane 0. The WinCE sound driver fills
+     * both planes, block 1 in plane 0, and starts with DMEN | DNXT. Starting
+     * on plane 1 played block 2 first, and the driver overwrote block 1 at
+     * the first interrupt. Other channels and QY7 keep the rule above.
+     */
+    if (!s->qy7_mode && (c->dcr & DCR_DIP) && (c->dcr & DCR_DMDL) &&
+        !(c->dcr & DCR_SMDL) && hpb_module_find(s, mod)) {
+        plane = 0;
     }
     hpb_chan_load_plane(s, ch, plane);
     c->active = true;
@@ -638,6 +692,8 @@ static void hpb_chan_start(ClarionHpbDmaState *s, int ch, bool next)
     }
     c->active = false;
     c->dstsr &= ~DSTSR_DMSTS;
+    trace_clarion_hpbdma_block(ch, c->plane, c->sar[c->plane],
+                               c->tcr[c->plane], c->hash);
     hpb_chan_complete(s, ch);
 }
 
@@ -692,6 +748,7 @@ bool clarion_hpbdma_feed(DeviceState *dev, hwaddr periph_addr, uint8_t val)
         address_space_write(&address_space_memory,
                             hpb_dma_addr(s, c->ddasr),
                             MEMTXATTRS_UNSPECIFIED, &val, 1);
+        c->hash = (c->hash ^ val) * 16777619u;
         c->ddasr++;
         c->left--;
         c->dtcsr = c->left;
@@ -758,7 +815,7 @@ void clarion_hpbdma_eod(DeviceState *dev, hwaddr periph_addr)
 
 /* --- channel registers ------------------------------------------------- */
 
-static uint64_t hpb_chan_read(void *opaque, hwaddr addr, unsigned size)
+static uint64_t hpb_chan_read_reg(void *opaque, hwaddr addr, unsigned size)
 {
     ClarionHpbDmaState *s = opaque;
     if (s->qy7_mode && addr == 0x80C) {
@@ -801,6 +858,15 @@ static uint64_t hpb_chan_read(void *opaque, hwaddr addr, unsigned size)
     case HPB_DSTSR: return hpb_chan_status(&s->ch[ch]);
     default:        return 0;
     }
+}
+
+static uint64_t hpb_chan_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint64_t val = hpb_chan_read_reg(opaque, addr, size);
+
+    trace_clarion_hpbdma_chan_read(addr / HPB_CHAN_STRIDE,
+                                   addr % HPB_CHAN_STRIDE, val);
+    return val;
 }
 
 static void hpb_chan_write(void *opaque, hwaddr addr, uint64_t val,
@@ -882,7 +948,10 @@ static void hpb_chan_write(void *opaque, hwaddr addr, uint64_t val,
                                     (c->dcr & DCR_DIP) ? c->plane ^ 1 : 0);
             }
         }
-        if (val & (DCMDR_DQEND | DCMDR_DQSPD | DCMDR_DMSPD)) {
+        if (val & DCMDR_DQEND) {
+            hpb_chan_stop(s, ch);
+        }
+        if (val & (DCMDR_DQSPD | DCMDR_DMSPD)) {
             s->ch[ch].active = false;
             s->ch[ch].next_requested = false;
         }
@@ -890,8 +959,7 @@ static void hpb_chan_write(void *opaque, hwaddr addr, uint64_t val,
 
     case HPB_DSTPR:
         if (val & DSTPR_DMSTP) {
-            s->ch[ch].active = false;
-            s->ch[ch].next_requested = false;
+            hpb_chan_stop(s, ch);
         }
         break;
 
@@ -912,7 +980,7 @@ static const MemoryRegionOps hpb_chan_ops = {
 
 /* --- shared registers -------------------------------------------------- */
 
-static uint64_t hpb_comm_read(void *opaque, hwaddr addr, unsigned size)
+static uint64_t hpb_comm_read_reg(void *opaque, hwaddr addr, unsigned size)
 {
     ClarionHpbDmaState *s = opaque;
     uint32_t act[2] = { 0, 0 };
@@ -937,11 +1005,21 @@ static uint64_t hpb_comm_read(void *opaque, hwaddr addr, unsigned size)
     }
 }
 
+static uint64_t hpb_comm_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint64_t val = hpb_comm_read_reg(opaque, addr, size);
+
+    trace_clarion_hpbdma_comm_read(addr, val);
+    return val;
+}
+
 static void hpb_comm_write(void *opaque, hwaddr addr, uint64_t val,
                            unsigned size)
 {
     ClarionHpbDmaState *s = opaque;
     int ch;
+
+    trace_clarion_hpbdma_comm_write(addr, val);
 
     switch (addr) {
     case HPB_DTIMR:
