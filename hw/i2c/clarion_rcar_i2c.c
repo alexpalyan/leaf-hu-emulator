@@ -99,6 +99,7 @@ struct ClarionTma460 {
     bool synthetic_profile;
     bool ist_status_pending;
     QEMUTimer ist_irq_timer;
+    QEMUTimer touch_report_timer;   /* drops a report the guest never read */
     bool system_header_active;
     bool profile_read_active;
     bool mode_write_pending;
@@ -286,6 +287,38 @@ static void clarion_tma460_schedule_ist_irq(ClarionTma460 *s,
 
 static void clarion_tma460_pointer_sync_state(ClarionTma460 *s);
 
+/*
+ * Early in boot the driver acks the IRQ without reading the report; drop it
+ * rather than hold back every later one. The guest never saw this report, so
+ * the press/release bookkeeping behind it is forgotten as well. Pointer
+ * position and button state stay: a tap queued behind the report is still
+ * wanted.
+ */
+static void clarion_tma460_drop_unread_report(ClarionTma460 *s)
+{
+    CLARION_LOG(LOG_UNIMP, "clarion-tma460: dropping unread touch report\n");
+    timer_del(&s->touch_report_timer);
+    s->touch_report_pending = false;
+    s->reported_button_down = false;
+    s->reported_pointer_valid = false;
+}
+
+/*
+ * The limit must not wait for the next input event: a tap that arrives while
+ * a report is unread is held back, and with no further input nothing would
+ * ever release it. Drop the report on time and send what was held back.
+ */
+static void clarion_tma460_touch_report_stale(void *opaque)
+{
+    ClarionTma460 *s = opaque;
+
+    if (!s->touch_report_pending) {
+        return;
+    }
+    clarion_tma460_drop_unread_report(s);
+    clarion_tma460_pointer_sync_state(s);
+}
+
 static const uint8_t clarion_tma460_enter_active[9] = {
     0x00, 0xff, 0x01, 0x38, 0x00, 0x00, 0xa0, 0x09, 0x17,
 };
@@ -465,6 +498,7 @@ static int clarion_tma460_event(I2CSlave *slave, enum i2c_event event)
             if (entry && entry->kind == TMA460_PROFILE_TOUCH_REPORT_DATA &&
                 s->response_index == s->response_len) {
                 s->touch_report_pending = false;
+                timer_del(&s->touch_report_timer);
                 touch_report_consumed = true;
                 CLARION_LOG(LOG_UNIMP,
                               "clarion-tma460: touch report consumed\n");
@@ -689,6 +723,9 @@ static bool clarion_tma460_emit_touch(ClarionTma460 *s, uint8_t event_id,
     s->touch_report[5] = event_id << 4; /* TARGET: EVTID occupies bits 5:4. */
     s->touch_report_pending = true;
     s->touch_report_time = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    /* the age test below is a strict ">", so expire one tick after it */
+    timer_mod(&s->touch_report_timer,
+              s->touch_report_time + TMA460_TOUCH_REPORT_STALE_MS + 1);
     CLARION_LOG(LOG_UNIMP,
                   "clarion-tma460: pointer report evt=%u x=%d y=%d raw_x=%u raw_y=%u\n",
                   event_id, pointer_x, pointer_y, x, y);
@@ -812,10 +849,6 @@ static void clarion_tma460_pointer_sync_state(ClarionTma460 *s)
         s->touch_queue_len = 0;
         return;
     }
-    /*
-     * Early in boot the driver acks the IRQ without reading the report;
-     * drop it rather than hold back every later one.
-     */
     if (s->touch_report_pending &&
         qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) - s->touch_report_time >
             TMA460_TOUCH_REPORT_STALE_MS) {
@@ -889,6 +922,8 @@ static void clarion_tma460_instance_init(Object *obj)
     s->ready_pulsed = false;
     timer_init_ms(&s->ist_irq_timer, QEMU_CLOCK_VIRTUAL,
                   clarion_tma460_delayed_ist_irq, s);
+    timer_init_ms(&s->touch_report_timer, QEMU_CLOCK_VIRTUAL,
+                  clarion_tma460_touch_report_stale, s);
     qdev_init_gpio_out(DEVICE(s), &s->irq, 1);
 }
 
@@ -925,6 +960,7 @@ void clarion_tma460_set_reset(DeviceState *dev, bool gpio_level)
 
     if (!release) {
         timer_del(&s->ist_irq_timer);
+        timer_del(&s->touch_report_timer);
         s->ready_pulsed = false;
         s->exit_response_delivered = false;
         s->pointer_valid = false;
