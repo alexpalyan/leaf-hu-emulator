@@ -76,8 +76,14 @@ typedef struct qy8r_sw_fragment_context {
 
 static void set_error(qy8r_sw_context *context, const char *message)
 {
+    /* Fragment workers may report errors concurrently. */
+    static volatile int error_lock;
+
     if (context) {
+        while (__atomic_exchange_n(&error_lock, 1, __ATOMIC_ACQUIRE)) {
+        }
         snprintf(context->error, sizeof(context->error), "%s", message);
+        __atomic_store_n(&error_lock, 0, __ATOMIC_RELEASE);
     }
 }
 

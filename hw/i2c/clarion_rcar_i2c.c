@@ -27,6 +27,7 @@
 #define TMA460_TOUCH_X_OFFSET 14
 #define TMA460_TOUCH_Y_OFFSET 9
 #define TMA460_TOUCH_REPORT_STALE_MS 500
+#define TMA460_TOUCH_QUEUE 16
 
 #define ICMCR  0x04
 #define ICMSR  0x0c
@@ -74,6 +75,12 @@ struct ClarionI2C4Recorder {
     I2CSlave parent_obj;
 };
 
+typedef struct ClarionTma460Touch {
+    uint8_t event;                  /* 1 down, 2 move, 3 up */
+    int x;
+    int y;
+} ClarionTma460Touch;
+
 struct ClarionTma460 {
     I2CSlave parent_obj;
     qemu_irq irq;
@@ -92,6 +99,7 @@ struct ClarionTma460 {
     bool synthetic_profile;
     bool ist_status_pending;
     QEMUTimer ist_irq_timer;
+    QEMUTimer touch_report_timer;   /* drops a report the guest never read */
     bool system_header_active;
     bool profile_read_active;
     bool mode_write_pending;
@@ -107,7 +115,8 @@ struct ClarionTma460 {
     uint16_t reported_pointer_x;
     uint16_t reported_pointer_y;
     bool touch_report_pending;
-    int64_t touch_report_time;
+    ClarionTma460Touch touch_queue[TMA460_TOUCH_QUEUE];
+    unsigned touch_queue_len;
     uint8_t touch_report[TMA460_PROFILE_POINT_SIZE];
     uint8_t mode_register;
     uint8_t mode_write_value;
@@ -276,6 +285,46 @@ static void clarion_tma460_schedule_ist_irq(ClarionTma460 *s,
 }
 
 static void clarion_tma460_pointer_sync_state(ClarionTma460 *s);
+static void clarion_tma460_touch_enqueue(ClarionTma460 *s, uint8_t event);
+
+/*
+ * Early in boot the driver acks the IRQ without reading the report; drop it
+ * rather than hold back every later one. The guest never saw this report, so
+ * the press/release bookkeeping behind it is forgotten as well. Pointer
+ * position and button state stay: a tap queued behind the report is still
+ * wanted.
+ */
+static void clarion_tma460_drop_unread_report(ClarionTma460 *s)
+{
+    CLARION_LOG(LOG_UNIMP, "clarion-tma460: dropping unread touch report\n");
+    timer_del(&s->touch_report_timer);
+    s->touch_report_pending = false;
+    if (s->touch_queue_len) {
+        return;     /* the state belongs to the last queued event */
+    }
+    s->reported_button_down = false;
+    s->reported_pointer_valid = false;
+    if (s->pointer_button_down && s->pointer_valid &&
+        !s->ignore_pointer_until_release) {
+        clarion_tma460_touch_enqueue(s, 1);     /* still held: re-press */
+    }
+}
+
+/*
+ * The limit must not wait for the next input event: a tap that arrives while
+ * a report is unread is held back, and with no further input nothing would
+ * ever release it. Drop the report on time and send what was held back.
+ */
+static void clarion_tma460_touch_report_stale(void *opaque)
+{
+    ClarionTma460 *s = opaque;
+
+    if (!s->touch_report_pending) {
+        return;
+    }
+    clarion_tma460_drop_unread_report(s);
+    clarion_tma460_pointer_sync_state(s);
+}
 
 static const uint8_t clarion_tma460_enter_active[9] = {
     0x00, 0xff, 0x01, 0x38, 0x00, 0x00, 0xa0, 0x09, 0x17,
@@ -456,6 +505,7 @@ static int clarion_tma460_event(I2CSlave *slave, enum i2c_event event)
             if (entry && entry->kind == TMA460_PROFILE_TOUCH_REPORT_DATA &&
                 s->response_index == s->response_len) {
                 s->touch_report_pending = false;
+                timer_del(&s->touch_report_timer);
                 touch_report_consumed = true;
                 CLARION_LOG(LOG_UNIMP,
                               "clarion-tma460: touch report consumed\n");
@@ -679,13 +729,62 @@ static bool clarion_tma460_emit_touch(ClarionTma460 *s, uint8_t event_id,
     s->touch_report[4] = 0; /* SYNTHETIC: reserved report byte. */
     s->touch_report[5] = event_id << 4; /* TARGET: EVTID occupies bits 5:4. */
     s->touch_report_pending = true;
-    s->touch_report_time = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    timer_mod(&s->touch_report_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+              TMA460_TOUCH_REPORT_STALE_MS);
     CLARION_LOG(LOG_UNIMP,
                   "clarion-tma460: pointer report evt=%u x=%d y=%d raw_x=%u raw_y=%u\n",
                   event_id, pointer_x, pointer_y, x, y);
     qemu_irq_raise(s->irq);
     qemu_irq_lower(s->irq);
     return true;
+}
+
+/*
+ * Presses and releases are recorded when they happen and delivered one at a
+ * time as the guest reads each report.
+ */
+static void clarion_tma460_touch_enqueue(ClarionTma460 *s, uint8_t event)
+{
+    ClarionTma460Touch t = {
+        .event = event, .x = s->pointer_x, .y = s->pointer_y,
+    };
+
+    if (event == 2 && s->touch_queue_len &&
+        s->touch_queue[s->touch_queue_len - 1].event != 3) {
+        s->touch_queue[s->touch_queue_len - 1].x = t.x;
+        s->touch_queue[s->touch_queue_len - 1].y = t.y;
+    } else if (s->touch_queue_len == TMA460_TOUCH_QUEUE) {
+        if (event != 2) {
+            s->touch_queue[s->touch_queue_len - 1] = t;
+        }
+    } else {
+        s->touch_queue[s->touch_queue_len++] = t;
+    }
+    if (event == 1) {
+        s->reported_button_down = true;
+    } else if (event == 3) {
+        s->reported_button_down = false;
+    }
+    s->reported_pointer_x = t.x + TMA460_TOUCH_X_OFFSET;
+    s->reported_pointer_y = t.y + TMA460_TOUCH_Y_OFFSET;
+    s->reported_pointer_valid = true;
+}
+
+static void clarion_tma460_touch_drain(ClarionTma460 *s)
+{
+    ClarionTma460Touch t;
+
+    if (s->touch_report_pending || !s->touch_queue_len) {
+        return;
+    }
+    t = s->touch_queue[0];
+    if (!clarion_tma460_emit_touch(s, t.event, t.x, t.y)) {
+        return;
+    }
+    s->touch_queue_len--;
+    memmove(&s->touch_queue[0], &s->touch_queue[1],
+            s->touch_queue_len * sizeof(s->touch_queue[0]));
 }
 
 static void clarion_tma460_pointer_event(DeviceState *dev, QemuConsole *src,
@@ -717,6 +816,23 @@ static void clarion_tma460_pointer_event(DeviceState *dev, QemuConsole *src,
             s->pointer_button_down != evt->btn.down) {
             s->pointer_button_down = evt->btn.down;
             s->pointer_dirty = true;
+            if (!clarion_tma460_pointer_mode_ready(s)) {
+                break;      /* the next sync decides what to ignore */
+            }
+            if (s->ignore_pointer_until_release) {
+                if (!s->pointer_button_down) {
+                    s->ignore_pointer_until_release = false;
+                }
+                break;
+            }
+            if (s->pointer_valid) {
+                if (s->pointer_button_down && !s->reported_button_down) {
+                    clarion_tma460_touch_enqueue(s, 1);
+                } else if (!s->pointer_button_down &&
+                           s->reported_button_down) {
+                    clarion_tma460_touch_enqueue(s, 3);
+                }
+            }
         } else if (evt->btn.down &&
                    (evt->btn.button == INPUT_BUTTON_WHEEL_UP ||
                     evt->btn.button == INPUT_BUTTON_WHEEL_DOWN)) {
@@ -731,67 +847,32 @@ static void clarion_tma460_pointer_event(DeviceState *dev, QemuConsole *src,
 
 static void clarion_tma460_pointer_sync_state(ClarionTma460 *s)
 {
-    uint8_t event_id;
-
     if (!clarion_tma460_pointer_mode_ready(s)) {
         s->pointer_dirty = false;
         s->reported_button_down = false;
         s->reported_pointer_valid = false;
         s->ignore_pointer_until_release = s->pointer_button_down;
+        s->touch_queue_len = 0;
         return;
-    }
-    /*
-     * Early in boot the driver acks the IRQ without reading the report;
-     * drop it rather than hold back every later one.
-     */
-    if (s->touch_report_pending &&
-        qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) - s->touch_report_time >
-            TMA460_TOUCH_REPORT_STALE_MS) {
-        CLARION_LOG(LOG_UNIMP,
-                      "clarion-tma460: dropping unread touch report\n");
-        s->touch_report_pending = false;
-        s->reported_button_down = false;
-        s->reported_pointer_valid = false;
     }
     if (s->ignore_pointer_until_release) {
         s->pointer_dirty = false;
         s->reported_button_down = false;
         s->reported_pointer_valid = false;
+        s->touch_queue_len = 0;
         if (!s->pointer_button_down) {
             s->ignore_pointer_until_release = false;
         }
         return;
     }
-    if (!s->pointer_dirty || !s->pointer_valid || s->touch_report_pending) {
-        return;
+    if (s->pointer_dirty && s->pointer_valid && s->pointer_button_down &&
+        s->reported_button_down && s->reported_pointer_valid &&
+        (s->reported_pointer_x != s->pointer_x + TMA460_TOUCH_X_OFFSET ||
+         s->reported_pointer_y != s->pointer_y + TMA460_TOUCH_Y_OFFSET)) {
+        clarion_tma460_touch_enqueue(s, 2);
     }
-
-    if (s->pointer_button_down && !s->reported_button_down) {
-        event_id = 1;
-    } else if (!s->pointer_button_down && s->reported_button_down) {
-        event_id = 3;
-    } else if (s->pointer_button_down && s->reported_button_down &&
-               s->reported_pointer_valid &&
-               (s->reported_pointer_x !=
-                    s->pointer_x + TMA460_TOUCH_X_OFFSET ||
-                s->reported_pointer_y !=
-                    s->pointer_y + TMA460_TOUCH_Y_OFFSET)) {
-        event_id = 2;
-    } else {
-        event_id = 0;
-    }
-    if (!event_id) {
-        s->pointer_dirty = false;
-        return;
-    }
-    if (clarion_tma460_emit_touch(s, event_id, s->pointer_x,
-                                   s->pointer_y)) {
-        s->pointer_dirty = false;
-        s->reported_button_down = s->pointer_button_down;
-        s->reported_pointer_x = s->pointer_x + TMA460_TOUCH_X_OFFSET;
-        s->reported_pointer_y = s->pointer_y + TMA460_TOUCH_Y_OFFSET;
-        s->reported_pointer_valid = true;
-    }
+    s->pointer_dirty = false;
+    clarion_tma460_touch_drain(s);
 }
 
 static void clarion_tma460_pointer_sync(DeviceState *dev)
@@ -833,6 +914,8 @@ static void clarion_tma460_instance_init(Object *obj)
     s->ready_pulsed = false;
     timer_init_ms(&s->ist_irq_timer, QEMU_CLOCK_VIRTUAL,
                   clarion_tma460_delayed_ist_irq, s);
+    timer_init_ms(&s->touch_report_timer, QEMU_CLOCK_VIRTUAL,
+                  clarion_tma460_touch_report_stale, s);
     qdev_init_gpio_out(DEVICE(s), &s->irq, 1);
 }
 
@@ -869,6 +952,7 @@ void clarion_tma460_set_reset(DeviceState *dev, bool gpio_level)
 
     if (!release) {
         timer_del(&s->ist_irq_timer);
+        timer_del(&s->touch_report_timer);
         s->ready_pulsed = false;
         s->exit_response_delivered = false;
         s->pointer_valid = false;
@@ -882,6 +966,7 @@ void clarion_tma460_set_reset(DeviceState *dev, bool gpio_level)
         s->reported_pointer_x = 0;
         s->reported_pointer_y = 0;
         s->touch_report_pending = false;
+        s->touch_queue_len = 0;
         memset(s->touch_report, 0, sizeof(s->touch_report));
         s->mode_register = 0; /* SYNTHETIC: chosen initial register-0 status. */
         s->ist_status_pending = s->synthetic_profile;

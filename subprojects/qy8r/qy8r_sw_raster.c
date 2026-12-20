@@ -1,4 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Expose POSIX threads and signal masks under the strict -std=c11 build. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
 /*
  * Software triangle rasterization adapted from albertbm's qy8gl plugin,
  * QEMU PR #5, commit 669b76a47114dc653556b5910b4a62c9c66ed886.
@@ -9,6 +19,15 @@
 
 #include <math.h>
 #include <string.h>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <unistd.h>
+#define QY8R_SW_HAVE_THREADS 1
+#endif
 
 static int wrap_coord(int coord, int size, int mode)
 {
@@ -157,11 +176,203 @@ static int shade_pixel(qy8r_sw_surface *surface, int x, int y,
     return 1;
 }
 
+/*
+ * Triangles are rasterized row by row.  Every pixel is shaded independently
+ * and writes only its own destination bytes, so rows can be handed to
+ * several host threads without changing a single output value.  Large
+ * triangles (full-screen UI quads, big glyph runs) dominate the guest GPU
+ * workload, so they are shared with a small worker pool; the calling thread
+ * always takes part and the call returns only when every row is done.
+ */
+typedef struct raster_job {
+    qy8r_sw_surface *surface;
+    const qy8r_sw_vertex *vertices;
+    size_t varying_count;
+    qy8r_sw_fragment_fn fragment;
+    void *opaque;
+    const qy8r_sw_blend *blend;
+    float area;
+    int x0, x1, y0, y1;
+#ifdef QY8R_SW_HAVE_THREADS
+    atomic_int next_row;
+    atomic_int failed;
+#else
+    int next_row;
+    int failed;
+#endif
+} raster_job;
+
+static int raster_row(const raster_job *job, int y)
+{
+    const qy8r_sw_vertex *vertices = job->vertices;
+    float area = job->area;
+
+    for (int x = job->x0; x <= job->x1; x++) {
+        float px = x + 0.5f;
+        float py = y + 0.5f;
+        float w0 = ((vertices[1].x - px) * (vertices[2].y - py) -
+                    (vertices[2].x - px) * (vertices[1].y - py)) /
+                   area;
+        float w1 = ((vertices[2].x - px) * (vertices[0].y - py) -
+                    (vertices[0].x - px) * (vertices[2].y - py)) /
+                   area;
+        float w2 = 1.0f - w0 - w1;
+        float varying[QY8R_SW_MAX_VARYINGS];
+
+        if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) {
+            continue;
+        }
+        for (size_t i = 0; i < job->varying_count; i++) {
+            varying[i] = w0 * vertices[0].varying[i] +
+                         w1 * vertices[1].varying[i] +
+                         w2 * vertices[2].varying[i];
+        }
+        if (!shade_pixel(job->surface, x, y, varying, job->varying_count,
+                         job->fragment, job->opaque, job->blend)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+#ifdef QY8R_SW_HAVE_THREADS
+
+/* Below this bounding-box size the hand-off costs more than it saves. */
+#define QY8R_SW_PARALLEL_MIN_PIXELS 4096
+#define QY8R_SW_MAX_POOL_THREADS 7
+
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t start;
+    pthread_cond_t done;
+    raster_job *job;
+    unsigned generation;
+    int active;
+    int workers;
+} pool = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER,
+    PTHREAD_COND_INITIALIZER, NULL, 0, 0, 0
+};
+static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
+
+static void raster_rows(raster_job *job)
+{
+    for (;;) {
+        int y;
+
+        if (atomic_load_explicit(&job->failed, memory_order_relaxed)) {
+            return;
+        }
+        y = atomic_fetch_add_explicit(&job->next_row, 1, memory_order_relaxed);
+        if (y > job->y1) {
+            return;
+        }
+        if (!raster_row(job, y)) {
+            atomic_store_explicit(&job->failed, 1, memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+static void *pool_worker(void *unused)
+{
+    unsigned seen = 0;
+
+    (void)unused;
+    pthread_mutex_lock(&pool.lock);
+    for (;;) {
+        raster_job *job;
+
+        while (pool.generation == seen) {
+            pthread_cond_wait(&pool.start, &pool.lock);
+        }
+        seen = pool.generation;
+        job = pool.job;
+        pthread_mutex_unlock(&pool.lock);
+        raster_rows(job);
+        pthread_mutex_lock(&pool.lock);
+        if (--pool.active == 0) {
+            pthread_cond_signal(&pool.done);
+        }
+    }
+    return NULL;
+}
+
+static void pool_init(void)
+{
+    const char *env = getenv("QY8R_SW_THREADS");
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    int want = cpus > 1 ? (int)cpus - 1 : 0;
+    sigset_t all, old;
+    pthread_attr_t attr;
+    int i;
+
+    if (want > QY8R_SW_MAX_POOL_THREADS) {
+        want = QY8R_SW_MAX_POOL_THREADS;
+    }
+    if (env && *env) {
+        want = atoi(env);
+        if (want < 0) {
+            want = 0;
+        }
+        if (want > QY8R_SW_MAX_POOL_THREADS) {
+            want = QY8R_SW_MAX_POOL_THREADS;
+        }
+    }
+    if (!want) {
+        return;
+    }
+    /* Workers must never take process-directed signals meant for QEMU. */
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 1024 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    for (i = 0; i < want; i++) {
+        pthread_t thread;
+
+        if (pthread_create(&thread, &attr, pool_worker, NULL)) {
+            break;
+        }
+        pool.workers++;
+    }
+    pthread_attr_destroy(&attr);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+
+/* Returns 1 when the job ran on the pool, 0 if the caller should do it. */
+static int pool_run(raster_job *job)
+{
+    pthread_once(&pool_once, pool_init);
+    if (!pool.workers) {
+        return 0;
+    }
+    pthread_mutex_lock(&pool.lock);
+    pool.job = job;
+    pool.active = pool.workers;
+    pool.generation++;
+    pthread_cond_broadcast(&pool.start);
+    pthread_mutex_unlock(&pool.lock);
+
+    raster_rows(job);
+
+    pthread_mutex_lock(&pool.lock);
+    while (pool.active) {
+        pthread_cond_wait(&pool.done, &pool.lock);
+    }
+    pool.job = NULL;
+    pthread_mutex_unlock(&pool.lock);
+    return 1;
+}
+
+#endif /* QY8R_SW_HAVE_THREADS */
+
 int qy8r_sw_raster_triangle(qy8r_sw_surface *surface,
                             const qy8r_sw_vertex vertices[3],
                             size_t varying_count, qy8r_sw_fragment_fn fragment,
                             void *opaque, const qy8r_sw_blend *blend)
 {
+    raster_job job;
     float area;
     int x0, x1, y0, y1;
 
@@ -192,31 +403,29 @@ int qy8r_sw_raster_triangle(qy8r_sw_surface *surface,
         y1 = surface->height - 1;
     }
 
+    job.surface = surface;
+    job.vertices = vertices;
+    job.varying_count = varying_count;
+    job.fragment = fragment;
+    job.opaque = opaque;
+    job.blend = blend;
+    job.area = area;
+    job.x0 = x0;
+    job.x1 = x1;
+    job.y0 = y0;
+    job.y1 = y1;
+#ifdef QY8R_SW_HAVE_THREADS
+    atomic_init(&job.next_row, y0);
+    atomic_init(&job.failed, 0);
+    if (y1 - y0 >= 3 &&
+        (long)(x1 - x0 + 1) * (y1 - y0 + 1) >= QY8R_SW_PARALLEL_MIN_PIXELS &&
+        pool_run(&job)) {
+        return !atomic_load(&job.failed);
+    }
+#endif
     for (int y = y0; y <= y1; y++) {
-        for (int x = x0; x <= x1; x++) {
-            float px = x + 0.5f;
-            float py = y + 0.5f;
-            float w0 = ((vertices[1].x - px) * (vertices[2].y - py) -
-                        (vertices[2].x - px) * (vertices[1].y - py)) /
-                       area;
-            float w1 = ((vertices[2].x - px) * (vertices[0].y - py) -
-                        (vertices[0].x - px) * (vertices[2].y - py)) /
-                       area;
-            float w2 = 1.0f - w0 - w1;
-            float varying[QY8R_SW_MAX_VARYINGS];
-
-            if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) {
-                continue;
-            }
-            for (size_t i = 0; i < varying_count; i++) {
-                varying[i] = w0 * vertices[0].varying[i] +
-                             w1 * vertices[1].varying[i] +
-                             w2 * vertices[2].varying[i];
-            }
-            if (!shade_pixel(surface, x, y, varying, varying_count, fragment,
-                             opaque, blend)) {
-                return 0;
-            }
+        if (!raster_row(&job, y)) {
+            return 0;
         }
     }
     return 1;

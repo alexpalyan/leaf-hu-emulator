@@ -44,6 +44,15 @@
 #define TMA616_TCH          11      /* touch count; 7-byte records follow */
 #define TMA616_REC_SIZE     7
 
+/*
+ * Reports are queued until the guest has read the previous one, so a quick
+ * press and release (or a click while the guest is busy) is never reduced
+ * to a lone release.  If the guest never reads, the queue still drains.
+ */
+#define TMA616_TOUCH_QUEUE  16
+#define TMA616_GAP_NS       (1LL * SCALE_MS)
+#define TMA616_WATCHDOG_NS  (3000LL * SCALE_MS)
+
 typedef enum ClarionTma616Mode {
     TMA616_OFF,                     /* held in reset */
     TMA616_BL,
@@ -59,11 +68,19 @@ typedef enum ClarionTma616Action {
     TMA616_ACT_APP_READY,           /* application started after 0x3B */
 } ClarionTma616Action;
 
+typedef struct ClarionTma616Touch {
+    uint8_t event;                  /* 1 down, 2 move, 3 up */
+    uint16_t x;
+    uint16_t y;
+} ClarionTma616Touch;
+
 struct ClarionTma616 {
     I2CSlave parent_obj;
     qemu_irq irq;
     QEMUTimer *pulse_timer;
     QEMUTimer *act_timer;
+    QEMUTimer *next_timer;          /* publish the next queued report */
+    QEMUTimer *flight_timer;        /* guest never read the report */
     QemuInputHandlerState *pointer_input;
 
     ClarionTma616Mode mode;
@@ -81,7 +98,13 @@ struct ClarionTma616 {
     bool was_down;
     uint16_t x;
     uint16_t y;
+    ClarionTma616Touch tq[TMA616_TOUCH_QUEUE];
+    unsigned tq_len;
+    bool in_flight;                 /* published, not yet read by the guest */
+    bool touch_read;                /* this transfer read the touch record */
 };
+
+static void clarion_tma616_consumed(ClarionTma616 *s);
 
 /* Parameter sizes, from the driver's block 0 table */
 static const uint8_t clarion_tma616_param_size[0x3d] = {
@@ -323,6 +346,10 @@ static int clarion_tma616_event(I2CSlave *slave, enum i2c_event event)
         if (s->writing) {
             clarion_tma616_write_done(s);
         }
+        if (s->touch_read) {
+            s->touch_read = false;
+            clarion_tma616_consumed(s);
+        }
         break;
     default:
         break;
@@ -348,6 +375,9 @@ static uint8_t clarion_tma616_recv(I2CSlave *slave)
     ClarionTma616 *s = CLARION_TMA616(slave);
     uint8_t off = s->off++;
 
+    if (s->mode == TMA616_OPERATING && off >= TMA616_TCH) {
+        s->touch_read = true;
+    }
     if (s->mode == TMA616_BL) {
         return off < sizeof(s->bl_resp) ? s->bl_resp[off] : 0;
     }
@@ -355,7 +385,8 @@ static uint8_t clarion_tma616_recv(I2CSlave *slave)
 }
 
 /* One touch in the operating mode report, then an interrupt */
-static void clarion_tma616_report(ClarionTma616 *s, int event)
+static void clarion_tma616_report(ClarionTma616 *s, int event,
+                                  uint16_t x, uint16_t y)
 {
     uint8_t *r = s->regs;
     uint8_t *rec = r + TMA616_TCH + 1;
@@ -363,15 +394,88 @@ static void clarion_tma616_report(ClarionTma616 *s, int event)
     r[TMA616_TCH - 1] = 0;
     r[TMA616_TCH] = 1;
     memset(rec, 0, TMA616_REC_SIZE);
-    rec[0] = s->x >> 8;
-    rec[1] = s->x;
-    rec[2] = s->y >> 8;
-    rec[3] = s->y;
+    rec[0] = x >> 8;
+    rec[1] = x;
+    rec[2] = y >> 8;
+    rec[3] = y;
     rec[4] = event == 3 ? 0 : 0x40;
     rec[5] = event << 5;
     rec[6] = 0x10;
-    trace_clarion_tma616_report(event, s->x, s->y);
+    trace_clarion_tma616_report(event, x, y);
     clarion_tma616_pulse(s);
+}
+
+static void clarion_tma616_publish(ClarionTma616 *s,
+                                   const ClarionTma616Touch *t)
+{
+    s->in_flight = true;
+    clarion_tma616_report(s, t->event, t->x, t->y);
+    timer_mod(s->flight_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TMA616_WATCHDOG_NS);
+}
+
+static void clarion_tma616_publish_next(ClarionTma616 *s)
+{
+    ClarionTma616Touch t;
+
+    if (s->mode != TMA616_OPERATING || !s->tq_len) {
+        s->in_flight = false;
+        s->tq_len = 0;
+        return;
+    }
+    t = s->tq[0];
+    s->tq_len--;
+    memmove(&s->tq[0], &s->tq[1], s->tq_len * sizeof(s->tq[0]));
+    clarion_tma616_publish(s, &t);
+}
+
+static void clarion_tma616_next_cb(void *opaque)
+{
+    clarion_tma616_publish_next(opaque);
+}
+
+/* The guest has not read the last report for a long time: move on. */
+static void clarion_tma616_flight_cb(void *opaque)
+{
+    clarion_tma616_publish_next(opaque);
+}
+
+/* Called when the guest finished reading the touch record. */
+static void clarion_tma616_consumed(ClarionTma616 *s)
+{
+    if (!s->in_flight) {
+        return;
+    }
+    timer_del(s->flight_timer);
+    if (s->tq_len) {
+        timer_mod(s->next_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TMA616_GAP_NS);
+    } else {
+        s->in_flight = false;
+    }
+}
+
+static void clarion_tma616_submit(ClarionTma616 *s, int event)
+{
+    ClarionTma616Touch t = { .event = event, .x = s->x, .y = s->y };
+
+    if (!s->in_flight) {
+        clarion_tma616_publish(s, &t);
+        return;
+    }
+    if (event == 2 && s->tq_len && s->tq[s->tq_len - 1].event != 3) {
+        /* merge movement into the pending down/move */
+        s->tq[s->tq_len - 1].x = t.x;
+        s->tq[s->tq_len - 1].y = t.y;
+        return;
+    }
+    if (s->tq_len == TMA616_TOUCH_QUEUE) {
+        if (event != 2) {
+            s->tq[s->tq_len - 1] = t;   /* never lose a press or release */
+        }
+        return;
+    }
+    s->tq[s->tq_len++] = t;
 }
 
 static void clarion_tma616_pointer_event(DeviceState *dev, QemuConsole *src,
@@ -414,12 +518,14 @@ static void clarion_tma616_pointer_sync(DeviceState *dev)
 
     if (s->mode != TMA616_OPERATING) {
         s->was_down = false;
+        s->tq_len = 0;
+        s->in_flight = false;
         return;
     }
     if (s->btn) {
-        clarion_tma616_report(s, s->was_down ? 2 : 1);
+        clarion_tma616_submit(s, s->was_down ? 2 : 1);
     } else if (s->was_down) {
-        clarion_tma616_report(s, 3);
+        clarion_tma616_submit(s, 3);
     }
     s->was_down = s->btn;
 }
@@ -460,6 +566,10 @@ void clarion_tma616_set_reset(DeviceState *dev, bool gpio_level)
         s->mode = TMA616_OFF;
         s->act = TMA616_ACT_NONE;
         timer_del(s->act_timer);
+        timer_del(s->next_timer);
+        timer_del(s->flight_timer);
+        s->tq_len = 0;
+        s->in_flight = false;
     } else if (s->mode == TMA616_OFF && s->act != TMA616_ACT_BL_READY) {
         clarion_tma616_later(s, TMA616_ACT_BL_READY, 2000);
     }
@@ -471,6 +581,11 @@ static void clarion_tma616_reset(DeviceState *dev)
 
     timer_del(s->pulse_timer);
     timer_del(s->act_timer);
+    timer_del(s->next_timer);
+    timer_del(s->flight_timer);
+    s->tq_len = 0;
+    s->in_flight = false;
+    s->touch_read = false;
     /* powered with reset released, bootloader idle */
     s->mode = TMA616_BL;
     s->act = TMA616_ACT_NONE;
@@ -490,6 +605,9 @@ static void clarion_tma616_realize(DeviceState *dev, Error **errp)
     s->pulse_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                   clarion_tma616_pulse_end, s);
     s->act_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, clarion_tma616_act, s);
+    s->next_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, clarion_tma616_next_cb, s);
+    s->flight_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                   clarion_tma616_flight_cb, s);
 }
 
 static void clarion_tma616_instance_init(Object *obj)
