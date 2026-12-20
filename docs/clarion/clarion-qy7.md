@@ -13,6 +13,11 @@ Omit `--headless` to use the display window. The QY7 guest takes longer to
 reach its display than the QY8 guest. The machine connects its display
 microcontroller to SCIF3; panel input is represented as guest protocol frames.
 
+For QY7, the launcher defaults to `-icount shift=2,sleep=off` when no
+`-icount` argument is supplied. This keeps WinCE time aligned with virtual
+time during idle periods. Pass `-icount shift=2,sleep=on` explicitly to opt
+back into host-time sleeping.
+
 ## GPS receiver
 
 The QY7 receiver sends A0 frames on SCIF7. QEMU generates the receiver's
@@ -350,10 +355,14 @@ address lists.
 ## Debugging with a host debugger
 
 Pausing the QEMU process with a host debugger while the guest is idle can let
-the virtual clock catch up when execution resumes if `-icount` uses its
-default `sleep=on`. On QY7 this can expire the modeled watchdog and make the
-launcher print `power cycle; restarting QEMU`. This is a watchdog reset, not
-the guest OFFP power-off path.
+the virtual clock catch up when execution resumes if `-icount` uses
+`sleep=on`. The QY7 launcher defaults to `sleep=off`, but an explicit
+`-icount shift=2,sleep=on` opts into the sleeping behavior. In `sleep=on`,
+the WinCE idle path arms TMU0 as a one-shot. Measured late wakeups (p90
+34 ms, maximum 157 ms) are not reflected in the guest clock, which fell
+behind virtual time by about half. The missed accounting is an inference
+from the measured clock difference and the kernel's separate timer paths.
+Use `sleep=off` for QY7 runs that need WinCE time to track virtual time.
 
 The QY7 watchdog is mapped at `0xFFCC0000` and uses `QEMU_CLOCK_VIRTUAL`.
 Its default `wdt-pclk` is 10,542,872 Hz, the mean of four hardware marker
@@ -365,12 +374,13 @@ timeout, above the approximately 3.001-second WinCE feed interval. The
 hardware samples and calculations are recorded in T311's evidence report.
 
 In T290, five-second host-debugger stops with `wdt=on` caused a watchdog
-power-cycle in 3/3 runs with the wrapper's `-icount shift=2` (the default
-`sleep=on`). With `-icount shift=2,sleep=off`, 0/3 runs power-cycled. A
-shorter one-second stop passed in one recorded control, so a short
-stop is not a guarantee: the watchdog's phase matters. The `qy7_wdt_timeout`
-trace event appeared before each observed restart in the five-second default
-`icount` controls.
+power-cycle in 3/3 runs with `-icount shift=2,sleep=on`; with
+`-icount shift=2,sleep=off`, 0/3 runs power-cycled. A shorter one-second stop
+passed in one recorded control, so a short stop is not a guarantee: the
+watchdog's phase matters. The `qy7_wdt_timeout` trace event appeared before
+each observed restart in the five-second `sleep=on` controls. The QY7
+launcher's default is now `sleep=off`; supply `sleep=on` explicitly to repeat
+the earlier default-mode condition.
 
 For host-debugger sessions, use:
 
