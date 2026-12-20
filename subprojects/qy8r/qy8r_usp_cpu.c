@@ -752,6 +752,7 @@ int qy8r_usp_cpu_execute(const qy8r_usp_program *program,
     uint16_t label_node[QY8R_USP_MAX_NODES];
     uint16_t label_count = 0;
     unsigned i, steps = 0, limit;
+    int labels_built;
 
     if (!program || !io || variant_index >= program->variant_count ||
         !program->variants[variant_index].valid) {
@@ -770,11 +771,8 @@ int qy8r_usp_cpu_execute(const qy8r_usp_program *program,
         }
         return 0;
     }
-    for (i = 0; i < variant->node_count; i++) {
-        if (variant->nodes[i].kind == QY8R_USP_NODE_LABEL) {
-            label_node[label_count++] = (uint16_t)i;
-        }
-    }
+    /* Built lazily: most fragment programs never take a branch. */
+    labels_built = 0;
     limit = io->max_steps ? io->max_steps : 4096;
     for (i = 0; i < variant->node_count && steps < limit;) {
         const qy8r_usp_node *node = &variant->nodes[i];
@@ -791,6 +789,15 @@ int qy8r_usp_cpu_execute(const qy8r_usp_program *program,
             if (ins->opcode == QY8R_USP_OP_BR &&
                 predicate_true(&io->state, ins->predicate)) {
                 unsigned j;
+                if (!labels_built) {
+                    unsigned n;
+                    for (n = 0; n < variant->node_count; n++) {
+                        if (variant->nodes[n].kind == QY8R_USP_NODE_LABEL) {
+                            label_node[label_count++] = (uint16_t)n;
+                        }
+                    }
+                    labels_built = 1;
+                }
                 for (j = 0; j < label_count; j++) {
                     const qy8r_usp_node *label = &variant->nodes[label_node[j]];
                     if (label->label == ins->branch_target_label) {

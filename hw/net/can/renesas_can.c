@@ -87,7 +87,20 @@ OBJECT_DECLARE_SIMPLE_TYPE(RenesasCANState, RENESAS_CAN)
 #define CAN_MKR_SIZE    0x040
 #define CAN_CTL_BASE    0x800   /* MCTL[64] and control registers         */
 #define CAN_CTL_SIZE    0x100
-#define CAN_TCU_AUTO_REPLY_GAP_MS 5
+/*
+ * Minimum spacing between two auto-reply frames. An 8-byte standard frame is
+ * about 111 bits, 222 us at 500 kbit/s, plus 3 bits of intermission; round
+ * up to a quarter millisecond. (This used to be 5 ms, which made every
+ * multi-frame ISO-TP exchange 20 times slower than the bus and ran the head
+ * unit into its own timeouts.)
+ */
+#define CAN_TCU_AUTO_REPLY_GAP_NS   (250 * SCALE_US)
+/*
+ * A reply whose mailbox still holds an unread frame waits for the guest to
+ * consume it, but only this long; after that it overwrites as a real
+ * controller would.
+ */
+#define CAN_TCU_AUTO_REPLY_BUSY_NS  (20 * SCALE_MS)
 
 /*
  * ID_INFO record: command 0x233 op c (46 6c), a status byte, then the TCU ID,
@@ -195,9 +208,10 @@ typedef struct CanRxSeqFrame {
 } CanRxSeqFrame;
 
 typedef struct CanAutoReply {
-    int64_t deadline_ms;
+    int64_t deadline_ns;
+    int64_t blocked_since_ns;   /* 0 = not waiting for a busy mailbox */
     uint64_t enqueue_order;
-    uint8_t min_gap_ms;
+    int64_t min_gap_ns;
     uint32_t id;
     bool ext;
     uint8_t dlc;
@@ -295,6 +309,7 @@ static void can_log(RenesasCANState *s, const char *fmt, ...)
 static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
                                   uint8_t dlc, const uint8_t *data);
 static void can_tcu_auto_reply_free(CanAutoReply *reply);
+static void can_tcu_auto_reply_kick(RenesasCANState *s);
 
 static const char *can_mode_name(uint8_t mode)
 {
@@ -496,22 +511,18 @@ static void can_inject(RenesasCANState *s, uint32_t id, bool ext, uint8_t dlc,
  */
 static uint8_t can_isr(RenesasCANState *s)
 {
-    uint32_t mier0 = can_ld(&s->mkr[MKR_MIER0], 4);
-    uint32_t mier1 = can_ld(&s->mkr[MKR_MIER1], 4);
+    uint64_t en = can_ld(&s->mkr[MKR_MIER0], 4) |
+                  (can_ld(&s->mkr[MKR_MIER1], 4) << 32);
     uint8_t isr = 0;
-    int i;
 
-    for (i = 0; i < 64; i++) {
-        bool en = i < 32 ? mier0 & BIT(i) : mier1 & BIT(i - 32);
+    /* only enabled mailboxes count, so walk just those */
+    while (en && isr != (ISR_RX | ISR_TX)) {
+        int i = ctz64(en);
         uint8_t ctl = s->ctl[i];
 
-        if (!en || !(ctl & MCTL_DATA)) {
-            continue;
-        }
-        if (ctl & MCTL_RECREQ) {
-            isr |= ISR_RX;
-        } else {
-            isr |= ISR_TX;
+        en &= en - 1;
+        if (ctl & MCTL_DATA) {
+            isr |= (ctl & MCTL_RECREQ) ? ISR_RX : ISR_TX;
         }
     }
     return isr;
@@ -660,6 +671,7 @@ static void can_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
                 }
             }
             can_update_irq(s);
+            can_tcu_auto_reply_kick(s);
         } else {
             can_st(&s->ctl[base], size, val);
             if (addr <= CAN_CTLR && addr + size > CAN_CTLR) {
@@ -815,10 +827,10 @@ static gint can_tcu_auto_reply_compare(gconstpointer a, gconstpointer b,
     const CanAutoReply *reply_b = b;
 
     (void)opaque;
-    if (reply_a->deadline_ms < reply_b->deadline_ms) {
+    if (reply_a->deadline_ns < reply_b->deadline_ns) {
         return -1;
     }
-    if (reply_a->deadline_ms > reply_b->deadline_ms) {
+    if (reply_a->deadline_ns > reply_b->deadline_ns) {
         return 1;
     }
     if (reply_a->enqueue_order < reply_b->enqueue_order) {
@@ -833,31 +845,69 @@ static gint can_tcu_auto_reply_compare(gconstpointer a, gconstpointer b,
 static void can_tcu_auto_reply_tick(void *opaque)
 {
     RenesasCANState *s = opaque;
-    CanAutoReply *reply = g_queue_pop_head(&s->tcu_auto_replies);
-    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
-    uint8_t min_gap_ms;
+    CanAutoReply *reply = g_queue_peek_head(&s->tcu_auto_replies);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t min_gap_ns;
+    int mbidx;
 
+    s->tcu_auto_reply_blocked = false;
     if (!reply) {
         return;
     }
-    if (reply->deadline_ms > now) {
-        g_queue_push_head(&s->tcu_auto_replies, reply);
-        timer_mod(s->tcu_auto_reply_timer, reply->deadline_ms);
+    /* bus spacing also holds when a new reply became the head meanwhile */
+    if (MAX(reply->deadline_ns, s->tcu_auto_reply_next_ns) > now) {
+        timer_mod_ns(s->tcu_auto_reply_timer,
+                     MAX(reply->deadline_ns, s->tcu_auto_reply_next_ns));
         return;
     }
+
+    /*
+     * Do not overwrite a frame the guest has not read yet: frames now follow
+     * each other at bus speed, faster than a guest interrupt handler may
+     * run. Wait for the guest to clear the mailbox (can_write() kicks this
+     * timer when it does), but not forever. Order is kept, since later
+     * replies wait behind this one.
+     */
+    mbidx = can_find_rx_mailbox(s, reply->id, reply->ext);
+    if (mbidx >= 0 && (s->ctl[mbidx] & MCTL_DATA)) {
+        if (!reply->blocked_since_ns) {
+            reply->blocked_since_ns = now;
+        }
+        if (now - reply->blocked_since_ns < CAN_TCU_AUTO_REPLY_BUSY_NS) {
+            s->tcu_auto_reply_blocked = true;
+            timer_mod_ns(s->tcu_auto_reply_timer,
+                         reply->blocked_since_ns +
+                         CAN_TCU_AUTO_REPLY_BUSY_NS);
+            return;
+        }
+        can_log(s, "event=tcu-auto-overrun source=tcu-auto-reply mailbox=%d"
+                " trigger=%s", mbidx, reply->trigger);
+    }
+
+    g_queue_pop_head(&s->tcu_auto_replies);
     can_log(s, "event=tcu-auto-reply source=tcu-auto-reply trigger=%s",
             reply->trigger);
-    min_gap_ms = reply->min_gap_ms;
+    min_gap_ns = reply->min_gap_ns;
     can_inject(s, reply->id, reply->ext, reply->dlc, reply->data,
                "tcu-auto-reply", false);
     can_tcu_auto_reply_free(reply);
+    s->tcu_auto_reply_next_ns =
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+        MAX(min_gap_ns, CAN_TCU_AUTO_REPLY_GAP_NS);
     reply = g_queue_peek_head(&s->tcu_auto_replies);
     if (reply) {
-        now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
-        timer_mod(s->tcu_auto_reply_timer,
-                  MAX(reply->deadline_ms,
-                      now + MAX(min_gap_ms,
-                                CAN_TCU_AUTO_REPLY_GAP_MS)));
+        timer_mod_ns(s->tcu_auto_reply_timer,
+                     MAX(reply->deadline_ns, s->tcu_auto_reply_next_ns));
+    }
+}
+
+/* The guest freed a mailbox: retry a reply that was waiting for one. */
+static void can_tcu_auto_reply_kick(RenesasCANState *s)
+{
+    if (s->tcu_auto_reply_blocked) {
+        s->tcu_auto_reply_blocked = false;
+        timer_mod_ns(s->tcu_auto_reply_timer,
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     }
 }
 
@@ -869,14 +919,14 @@ static void can_tcu_auto_reply_queue_delay_gap(RenesasCANState *s,
                                                uint8_t min_gap_ms)
 {
     CanAutoReply *reply = g_new0(CanAutoReply, 1);
-    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     CanAutoReply *old_head = g_queue_peek_head(&s->tcu_auto_replies);
     char hex[2 * 8 + 1];
     int i;
 
-    reply->deadline_ms = now + delay_ms;
+    reply->deadline_ns = now + delay_ms * SCALE_MS;
     reply->enqueue_order = s->tcu_auto_reply_next_order++;
-    reply->min_gap_ms = min_gap_ms;
+    reply->min_gap_ns = min_gap_ms * SCALE_MS;
     reply->id = 0x6ac;
     reply->dlc = dlc;
     memcpy(reply->data, data, dlc);
@@ -1368,22 +1418,6 @@ static void can_tcu_auto_reply_tx(RenesasCANState *s, uint32_t id, bool ext,
             }
         }
     }
-}
-
-void renesas_can_set_tx_listener(DeviceState *dev, RenesasCanTxFn fn,
-                                 void *opaque)
-{
-    RenesasCANState *s = RENESAS_CAN(dev);
-
-    s->tx_listener = fn;
-    s->tx_listener_opaque = opaque;
-}
-
-void renesas_can_inject_frame(DeviceState *dev, uint32_t id,
-                              const uint8_t *data, unsigned dlc)
-{
-    can_inject(RENESAS_CAN(dev), id, false, MIN(dlc, 8), data, "mcan-panel",
-               false);
 }
 
 static void can_rx_set(Object *obj, const char *value, Error **errp)
