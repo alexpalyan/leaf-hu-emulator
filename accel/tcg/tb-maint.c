@@ -1234,33 +1234,6 @@ static bool tb_page_range_has_tb(PageDesc *p, tb_page_addr_t start,
  * Called via softmmu_template.h when code areas are written to with
  * iothread mutex not held.
  */
-/*
- * Return true if any TB on page @p overlaps [start, last] (both within
- * the page). Call with @p locked.
- */
-static bool tb_page_range_has_tb(PageDesc *p, tb_page_addr_t start,
-                                 tb_page_addr_t last)
-{
-    TranslationBlock *tb;
-    PageForEachNext n;
-
-    PAGE_FOR_EACH_TB(start, last, p, tb, n) {
-        tb_page_addr_t tb_start = tb_page_addr0(tb);
-        tb_page_addr_t tb_last = tb_start + tb->size - 1;
-
-        if (n == 0) {
-            tb_last = MIN(tb_last, tb_start | ~TARGET_PAGE_MASK);
-        } else {
-            tb_start = tb_page_addr1(tb);
-            tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
-        }
-        if (!(tb_last < start || tb_start > last)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
                                    unsigned len, uintptr_t ra)
 {
