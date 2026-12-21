@@ -32,6 +32,10 @@
 #define CLARION_HPBDMA_QY8_NUM_IRQ  5
 #define CLARION_HPBDMA_IRQ_BASE_SPI 91      /* IRQ 123 - 32 */
 
+/* QY7 SSI transmit data registers, the module side of channels 12 and 13 */
+#define CLARION_QY7_SSI1_TDR        0xFFE10008
+#define CLARION_QY7_SSI2_TDR        0xFFE20008
+
 /*
  * Deliver a byte received on peripheral register periph_addr to an armed
  * module-to-memory channel. Returns true if DMA consumed the byte.

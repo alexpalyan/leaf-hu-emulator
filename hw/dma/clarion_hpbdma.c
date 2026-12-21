@@ -324,6 +324,14 @@ static hwaddr hpb_module_addr(ClarionHpbDmaState *s, int ch)
     if (s->qy7_mode && (ch == 8 || ch == 9)) {
         return 0xffe4c030;
     }
+    /*
+     * QY7 wavessi1/2.dll play on channel 12 (SSI1) and 13 (SSI2), registry
+     * PLAY_CH; the module side is the channel's SSITDR. The voice sink
+     * (clarion-hpbif) attaches under these addresses and paces the channel.
+     */
+    if (s->qy7_mode && (ch == 12 || ch == 13)) {
+        return ch == 12 ? CLARION_QY7_SSI1_TDR : CLARION_QY7_SSI2_TDR;
+    }
     /* The HPBIF3 row is a QY8 finding; QY7 keeps its old lookup. */
     if (s->qy7_mode && ch == 31) {
         return HPB_NO_MODULE;
@@ -613,12 +621,17 @@ void clarion_hpbdma_module_poke(DeviceState *dev, hwaddr periph_addr)
     hpb_service_module(CLARION_HPBDMA(dev), periph_addr);
 }
 
-/* Memory to a module that paces the channel: the voice port. */
+/*
+ * Memory to a module that paces the channel: the voice port (QY8 HPBIF3,
+ * QY7 SSI1/SSI2). On QY7 the WinCE wave driver ends a sound the same way;
+ * without the end interrupt of the short last set, module_txstop reports
+ * "error DMAC Finished" and the voice locks up (ERR_MDL_WAVEDEV).
+ */
 static bool hpb_chan_paced(ClarionHpbDmaState *s, int ch)
 {
     ClarionHpbChan *c = &s->ch[ch];
 
-    return !s->qy7_mode && (c->dcr & DCR_DMDL) && !(c->dcr & DCR_SMDL) &&
+    return (c->dcr & DCR_DMDL) && !(c->dcr & DCR_SMDL) &&
            hpb_module_find(s, hpb_module_addr(s, ch));
 }
 
@@ -644,7 +657,17 @@ static void hpb_chan_end(ClarionHpbDmaState *s, int ch)
         }
         trace_clarion_hpbdma_block(ch, c->plane, c->sar[c->plane],
                                    c->tcr[c->plane], c->hash);
-        hpb_chan_complete(s, ch);
+        if (s->qy7_mode) {
+            /*
+             * QY7 wavessi1/2.dll (module_txstop) masks the channel in
+             * DINTMR right after DQEND and then expects the end bit in
+             * DINTSR (dmac_IsFinished). Raising the interrupt now would let
+             * the driver's interrupt thread take the bit first.
+             */
+            s->dintsr[ch / 32] |= 1u << (ch % 32);
+        } else {
+            hpb_chan_complete(s, ch);
+        }
     }
     c->active = false;
     c->next_requested = false;
@@ -675,9 +698,12 @@ static void hpb_chan_start(ClarionHpbDmaState *s, int ch, bool next)
      * An idle channel reports NDP0 in DSTSR, so on QY8 it starts on set 0
      * with or without DNXT. The WinCE sound driver fills both planes and
      * starts with DMEN | DNXT; starting on plane 1 played its second buffer
-     * first. QY7 keeps the old rule.
+     * first. QY7 keeps the old rule, except for the paced voice channels:
+     * wavessi1/2.dll write both sets, start with DMEN | DNXT and refill set 0
+     * at the first interrupt, so starting on set 1 had the driver rewrite the
+     * set being played and every buffer began with a jump.
      */
-    if (s->qy7_mode && (c->dcr & DCR_DIP) && next) {
+    if (s->qy7_mode && (c->dcr & DCR_DIP) && next && !hpb_chan_paced(s, ch)) {
         plane = c->plane ^ 1;
     }
     hpb_chan_load_plane(s, ch, plane);
