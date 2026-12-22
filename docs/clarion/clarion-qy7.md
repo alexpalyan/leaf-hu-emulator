@@ -33,6 +33,12 @@ unit. A complete dump is not affected: it boots through its own IPL as
 before. The updater path of the boot loaders (boot mode flag, update card
 checks) does not exist on this route.
 
+An erased image with no kernel image at `0x40000` either, such as a bare NOR
+or one that holds only a `PROD` block, starts at the reset vector as it did
+before this loader existed, and QEMU prints a warning. The machine stops with
+an error only when the image does hold a kernel image header that does not
+add up.
+
 Checked with a `QY7200ND` image (`X110NBNI.147`): the map appears and MENU
 opens about three minutes after start.
 

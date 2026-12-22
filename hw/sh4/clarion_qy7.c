@@ -838,6 +838,10 @@ static void qy7_reset(void *opaque)
  * built from firmware defaults so that it carries no data of a real unit)
  * has erased flash at offset 0. For such an image the machine does the copy
  * itself: the CE ROM header gives the load address and nk.exe's entry point.
+ *
+ * An erased image with no kernel image either (a bare NOR, or one that holds
+ * only a PROD block) starts where it did before this loader existed, at the
+ * reset vector 0xa0000000, where erased flash runs nothing.
  */
 #define QY7_NK1_NOR_OFF 0x40000
 #define QY7_CE_ROMHDR_LEN 0x54
@@ -858,6 +862,7 @@ static bool qy7_nor_has_ipl(BlockBackend *blk)
     return false;
 }
 
+/* The entry point of the kernel image, or 0 when the image holds none. */
 static uint32_t qy7_builtin_load_nk1(BlockBackend *blk)
 {
     uint8_t hdr[0x4c], rh[QY7_CE_ROMHDR_LEN];
@@ -866,9 +871,10 @@ static uint32_t qy7_builtin_load_nk1(BlockBackend *blk)
 
     if (blk_pread(blk, QY7_NK1_NOR_OFF, sizeof(hdr), hdr, 0) < 0 ||
         memcmp(hdr + 0x40, "ECEC", 4)) {
-        error_report("clarion-qy7: the flash image has neither boot loaders "
-                     "nor a kernel image at 0x%x", QY7_NK1_NOR_OFF);
-        exit(1);
+        warn_report("clarion-qy7: the flash image has neither boot loaders "
+                    "nor a kernel image at 0x%x; starting at the reset vector",
+                    QY7_NK1_NOR_OFF);
+        return 0;
     }
     ptoc = ldl_le_p(hdr + 0x44);
     roff = ldl_le_p(hdr + 0x48);
@@ -1110,7 +1116,11 @@ static void qy7_init(MachineState *machine)
                           0);
 
     if (dinfo && !qy7_nor_has_ipl(blk_by_legacy_dinfo(dinfo))) {
-        reset->entry = qy7_builtin_load_nk1(blk_by_legacy_dinfo(dinfo));
+        uint32_t entry = qy7_builtin_load_nk1(blk_by_legacy_dinfo(dinfo));
+
+        if (entry) {
+            reset->entry = entry;
+        }
     }
 
     clarion_sh4_core_init(cpu, sysmem);
