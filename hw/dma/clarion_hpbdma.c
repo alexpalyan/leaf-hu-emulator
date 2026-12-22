@@ -631,6 +631,10 @@ static bool hpb_chan_paced(ClarionHpbDmaState *s, int ch)
 {
     ClarionHpbChan *c = &s->ch[ch];
 
+    /* On QY7 only the voice channels (SSI1/SSI2); the card keeps its rules. */
+    if (s->qy7_mode && ch != 12 && ch != 13) {
+        return false;
+    }
     return (c->dcr & DCR_DMDL) && !(c->dcr & DCR_SMDL) &&
            hpb_module_find(s, hpb_module_addr(s, ch));
 }

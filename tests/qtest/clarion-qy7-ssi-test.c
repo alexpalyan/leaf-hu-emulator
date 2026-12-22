@@ -124,6 +124,13 @@ static void test_reset_latch(void)
     g_assert_cmphex(qtest_readl(qts, SSI_RST) & 0x800, ==, 0x800);
     qtest_writel(qts, SSI_RST_A7, 0);
     g_assert_cmphex(qtest_readl(qts, SSI_RST), ==, 0);
+
+    /* A machine reset (leaving the diagnostic menu) clears the SSI state. */
+    qtest_writel(qts, SSI_RST_A7, 0x400);
+    qtest_writel(qts, SSI_A7_BASE + 0x10000 + SSICR, 0x1c09c033);
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, SSI_RST), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SSI_A7_BASE + 0x10000 + SSICR), ==, 0);
     qtest_quit(qts);
 }
 
@@ -235,7 +242,7 @@ static void test_wav(void)
     g_unlink(wav);
 }
 
-/* An erased 8 MiB NOR with only the PROD record the machine checks. */
+/* An 8 MiB NOR, erased but for word 0 and the PROD record. */
 static char *make_flash(void)
 {
     g_autofree uint8_t *img = g_malloc(8 * 1024 * 1024);
@@ -244,6 +251,8 @@ static char *make_flash(void)
 
     g_assert_cmpint(fd, >=, 0);
     memset(img, 0xff, 8 * 1024 * 1024);
+    /* Not erased at 0, so a machine that checks for a boot loader starts. */
+    memset(img, 0, 4);
     memcpy(img + 0xa000, "PROD", 4);
     memcpy(img + 0xa040, "QY7200ND", 8);
     g_assert_cmpint(write(fd, img, 8 * 1024 * 1024), ==, 8 * 1024 * 1024);

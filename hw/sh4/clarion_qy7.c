@@ -143,6 +143,8 @@ typedef struct QY7MachineState {
     bool tmu_slew_lost_ticks;
     uint32_t audio_rate;        /* guidance voice rate, Hz */
     uint32_t audio_buffer_ms;
+    uint32_t ssi_regs[3][16];   /* SSI0-2, cleared on machine reset */
+    uint32_t ssi_rst;           /* SSI module reset latch */
 } QY7MachineState;
 
 typedef struct QY7DispSink {
@@ -165,37 +167,37 @@ typedef struct QY7DispSink {
 #define QY7_SSI_SIZE    0x30000
 #define QY7_SSISR_IDLE  (BIT(25) | BIT(24) | BIT(0))
 
-static uint32_t qy7_ssi_regs[3][16];
-
 static uint64_t qy7_ssi_read(void *opaque, hwaddr addr, unsigned size)
 {
+    QY7MachineState *s = opaque;
     unsigned ch = addr >> 16, reg = (addr & 0xffff) >> 2;
 
     if (ch > 2 || reg >= 16) {
         return 0;
     }
     if (reg == 1) {
-        return qy7_ssi_regs[ch][1] | QY7_SSISR_IDLE;
+        return s->ssi_regs[ch][1] | QY7_SSISR_IDLE;
     }
-    return qy7_ssi_regs[ch][reg];
+    return s->ssi_regs[ch][reg];
 }
 
 static void qy7_ssi_write(void *opaque, hwaddr addr, uint64_t val,
                           unsigned size)
 {
+    QY7MachineState *s = opaque;
     unsigned ch = addr >> 16, reg = (addr & 0xffff) >> 2;
 
     if (ch > 2 || reg >= 16 || reg == 2) {
         return;                         /* SSITDR without a sink: dropped */
     }
-    if (reg == 0 && qy7_ssi_regs[ch][0] != val) {
+    if (reg == 0 && s->ssi_regs[ch][0] != val) {
         qemu_log_mask(LOG_UNIMP, "qy7.ssi%u: SSICR 0x%08" PRIx64 "\n",
                       ch, val);
     }
     if (reg == 1) {
         val = 0;                        /* status bits: write-1-to-clear */
     }
-    qy7_ssi_regs[ch][reg] = val;
+    s->ssi_regs[ch][reg] = val;
 }
 
 static const MemoryRegionOps qy7_ssi_ops = {
@@ -212,21 +214,23 @@ static const MemoryRegionOps qy7_ssi_ops = {
  * sleeps 50 ms and reports "module_reset failure!" unless the bit reads back
  * set; then it clears it. The driver resets its SSI after every sound, so
  * without this the voice stops after the first chime. The register is a
- * plain read-back latch; no reset is modelled.
+ * plain read-back latch, cleared on machine reset.
  */
 #define QY7_SSI_RST     0xffcc0024
 
-static uint32_t qy7_ssi_rst;
-
 static uint64_t qy7_rst_read(void *opaque, hwaddr addr, unsigned size)
 {
-    return qy7_ssi_rst;
+    QY7MachineState *s = opaque;
+
+    return s->ssi_rst;
 }
 
 static void qy7_rst_write(void *opaque, hwaddr addr, uint64_t val,
                           unsigned size)
 {
-    qy7_ssi_rst = val;
+    QY7MachineState *s = opaque;
+
+    s->ssi_rst = val;
 }
 
 static const MemoryRegionOps qy7_rst_ops = {
@@ -945,12 +949,15 @@ static void qy7_set_micom_antitheft_release(Object *obj, bool value,
 
 typedef struct QY7ResetData {
     SuperHCPU *cpu;
+    QY7MachineState *machine;
 } QY7ResetData;
 
 static void qy7_reset(void *opaque)
 {
     QY7ResetData *reset = opaque;
 
+    memset(reset->machine->ssi_regs, 0, sizeof(reset->machine->ssi_regs));
+    reset->machine->ssi_rst = 0;
     cpu_reset(CPU(reset->cpu));
     reset->cpu->env.pc = 0xa0000000;
 }
@@ -1111,9 +1118,10 @@ static void qy7_init(MachineState *machine)
         MemoryRegion *ssi = g_new0(MemoryRegion, 1);
         MemoryRegion *ssi_a7 = g_new0(MemoryRegion, 1);
 
-        memory_region_init_io(ssi, NULL, &qy7_ssi_ops, NULL, "qy7.ssi",
+        memory_region_init_io(ssi, NULL, &qy7_ssi_ops, qmachine, "qy7.ssi",
                               QY7_SSI_SIZE);
-        memory_region_init_io(ssi_a7, NULL, &qy7_ssi_ops, NULL, "qy7.ssi-a7",
+        memory_region_init_io(ssi_a7, NULL, &qy7_ssi_ops, qmachine,
+                              "qy7.ssi-a7",
                               QY7_SSI_SIZE);
         qy7_ssi_sink(machine, dmac, ssi, ssi_a7, CLARION_QY7_SSI1_TDR,
                      "clarion-qy7-ssi1");
@@ -1127,7 +1135,8 @@ static void qy7_init(MachineState *machine)
         MemoryRegion *rst = g_new0(MemoryRegion, 1);
         MemoryRegion *rst_a7 = g_new0(MemoryRegion, 1);
 
-        memory_region_init_io(rst, NULL, &qy7_rst_ops, NULL, "qy7.ssi-rst", 4);
+        memory_region_init_io(rst, NULL, &qy7_rst_ops, qmachine, "qy7.ssi-rst",
+                              4);
         memory_region_add_subregion_overlap(sysmem, QY7_SSI_RST, rst, 1);
         memory_region_init_alias(rst_a7, NULL, "qy7.ssi-rst-a7", rst, 0, 4);
         memory_region_add_subregion_overlap(sysmem, A7ADDR(QY7_SSI_RST),
@@ -1142,6 +1151,7 @@ static void qy7_init(MachineState *machine)
                 clarion_qy7_int2_timer_irq(int2, 2), NULL);
     reset = g_new0(QY7ResetData, 1);
     reset->cpu = cpu;
+    reset->machine = qmachine;
     qemu_register_reset(qy7_reset, reset);
     memory_region_init_ram(ram, NULL, "qy7.ram", QY7_RAM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, QY7_RAM_BASE, ram);
