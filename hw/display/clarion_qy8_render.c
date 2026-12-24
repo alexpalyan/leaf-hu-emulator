@@ -1884,6 +1884,7 @@ static GPtrArray *export_modules;
 static gboolean export_words_checked;
 static guint64 catalog_tb_count;
 static gboolean catalog_logged;
+static gboolean catalog_ready;
 
 static void json_quote(GString *s, const char *v)
 {
@@ -1975,8 +1976,10 @@ static const char *module_for_lr(uint64_t raw, char *unknown, size_t n)
 
 static const Qy8RenderExport *find_export(uint32_t pc)
 {
-    const Qy8RenderExport *x =
-        g_hash_table_lookup(export_map, GUINT_TO_POINTER(pc));
+    const Qy8RenderExport *x = catalog_ready
+                                   ? g_hash_table_lookup(export_map,
+                                                         GUINT_TO_POINTER(pc))
+                                   : NULL;
     if (!x) {
         x = g_hash_table_lookup(dynamic_exports, GUINT_TO_POINTER(pc));
     }
@@ -3904,9 +3907,18 @@ static const Qy8RenderDispatch *render_dispatch_lookup(const char *name)
 static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
 {
     (void)userdata;
-    if (!export_modules->len && catalog_tb_count++ % 256 == 0 &&
+    uint32_t tb_pc = (uint32_t)qemu_plugin_tb_vaddr(tb);
+    Qy8RenderModule *pc_module =
+        qy8_render_module_for_pc(export_modules, tb_pc);
+    gboolean process_retry = pc_module != NULL;
+    gboolean scheduled_retry = catalog_tb_count++ % 256 == 0;
+
+    if (!catalog_ready &&
+        ((!export_modules->len && scheduled_retry) ||
+         (export_modules->len && (process_retry || scheduled_retry))) &&
         qy8_render_catalog_ensure(required_names, G_N_ELEMENTS(required_names),
-                                  export_map, export_modules)) {
+                                  export_map, export_modules, tb_pc)) {
+        catalog_ready = TRUE;
         for (size_t i = 0; i < G_N_ELEMENTS(required_names); i++) {
             Qy8RenderExport *entry =
                 qy8_render_export_by_name(export_map, required_names[i]);
@@ -3970,6 +3982,33 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
 static void plugin_exit(void *userdata)
 {
     (void)userdata;
+    gboolean missing[2] = { FALSE, FALSE };
+    gboolean reported[2] = { FALSE, FALSE };
+
+    if (!catalog_ready) {
+        for (size_t i = 0; i < G_N_ELEMENTS(required_names); i++) {
+            if (!qy8_render_export_by_name(export_map, required_names[i])) {
+                guint module =
+                    g_str_equal(qy8_render_export_module_name(required_names[i]),
+                                "libEGL.dll")
+                        ? 0
+                        : 1;
+                missing[module] = TRUE;
+            }
+        }
+        for (size_t i = 0; i < G_N_ELEMENTS(required_names); i++) {
+            guint module =
+                g_str_equal(qy8_render_export_module_name(required_names[i]),
+                            "libEGL.dll")
+                    ? 0
+                    : 1;
+            if (missing[module] && !reported[module]) {
+                reported[module] = TRUE;
+                error_report("clarion-qy8-render: export catalog for %s is incomplete",
+                             module ? "libGLESv2.dll" : "libEGL.dll");
+            }
+        }
+    }
     GString *s = g_string_new(NULL);
     g_string_append_printf(
         s, "{\"seq\":\"%" PRIu64 "\",\"kind\":\"histogram\",\"functions\":{",

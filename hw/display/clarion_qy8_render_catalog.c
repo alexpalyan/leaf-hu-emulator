@@ -39,12 +39,13 @@ static gboolean read_guest_string(uint32_t address, char *value, size_t size)
     size_t used = 0;
 
     while (used + 1 < size) {
+        uint32_t current = address + used;
+        size_t page_left = 0x1000 - (current & 0xfff);
+        size_t chunk = MIN(MIN(size - used - 1, 32), page_left);
         GByteArray *bytes = g_byte_array_new();
-        size_t chunk = MIN(size - used - 1, 32);
-        gboolean ok = read_guest((uint64_t)address + used, chunk, bytes);
         const uint8_t *nul;
 
-        if (!ok) {
+        if (!read_guest(current, chunk, bytes)) {
             g_byte_array_unref(bytes);
             value[used] = 0;
             return FALSE;
@@ -67,24 +68,32 @@ static gboolean read_guest_string(uint32_t address, char *value, size_t size)
 }
 
 static gboolean map_rva(const Qy8RenderModule *module, uint32_t rva,
-                        uint32_t *address)
+                        size_t size, uint32_t *address)
 {
     for (uint32_t i = 0; i < module->sections; i++) {
         uint64_t section = (uint64_t)module->o32 + i * 0x18;
-        uint32_t vsize, section_rva, psize, data_va;
-        uint32_t extent;
+        uint32_t vsize, section_rva, psize, data_va, flags;
+        uint64_t offset;
 
         if (!read_guest_u32(section, &vsize) ||
             !read_guest_u32(section + 4, &section_rva) ||
             !read_guest_u32(section + 8, &psize) ||
-            !read_guest_u32(section + 12, &data_va)) {
+            !read_guest_u32(section + 12, &data_va) ||
+            !read_guest_u32(section + 20, &flags)) {
             continue;
         }
-        extent = MAX(vsize, psize);
-        if (rva >= section_rva &&
-            (uint64_t)rva < (uint64_t)section_rva + extent && data_va) {
-            *address = data_va + rva - section_rva;
-            return TRUE;
+        if (rva < section_rva || (flags & 0x2000) || !data_va) {
+            continue;
+        }
+        offset = (uint64_t)rva - section_rva;
+        if (offset < vsize && size <= vsize - offset && offset < psize &&
+            size <= psize - offset) {
+            uint64_t va = (uint64_t)data_va + offset;
+
+            if (va <= UINT32_MAX) {
+                *address = va;
+                return TRUE;
+            }
         }
     }
     return FALSE;
@@ -143,6 +152,11 @@ Qy8RenderModule *qy8_render_module_by_name(GPtrArray *modules, const char *name)
     return NULL;
 }
 
+const char *qy8_render_export_module_name(const char *name)
+{
+    return g_str_has_prefix(name, "egl") ? "libEGL.dll" : "libGLESv2.dll";
+}
+
 Qy8RenderModule *qy8_render_module_for_pc(GPtrArray *modules, uint32_t pc)
 {
     pc &= ~1u;
@@ -192,89 +206,167 @@ static gboolean find_romhdr(uint32_t *romhdr, GPtrArray *modules)
     return FALSE;
 }
 
-static gboolean lookup_export(const Qy8RenderModule *module, const char *wanted,
-                              uint32_t *rva, uint32_t *word,
-                              const char **reason)
+static gboolean map_loaded_rva(const Qy8RenderModule *module, uint32_t rva,
+                               size_t size, uint32_t *address)
+{
+    uint64_t va = (uint64_t)module->vbase + rva;
+
+    if (rva > module->vsize || size > module->vsize - rva ||
+        va > UINT32_MAX) {
+        return FALSE;
+    }
+    *address = va;
+    return TRUE;
+}
+
+static gboolean map_export_rva(const Qy8RenderModule *module, uint32_t rva,
+                               size_t size, uint32_t *address,
+                               gboolean loaded)
+{
+    return loaded ? map_loaded_rva(module, rva, size, address)
+                  : map_rva(module, rva, size, address);
+}
+
+static gboolean rva_range_valid(const Qy8RenderModule *module, uint32_t rva,
+                                size_t size)
+{
+    return rva <= module->vsize && size <= module->vsize - rva;
+}
+
+static gboolean lookup_module_exports(
+    const Qy8RenderModule *module, const char *const *names, size_t count,
+    GHashTable *exports, gboolean loaded)
 {
     uint32_t exp, nfunc, nname, af_rva, an_rva, ao_rva;
     uint32_t af, an, ao;
+    GHashTable *name_ordinals;
+    gboolean complete = TRUE;
+    gboolean needed = FALSE;
 
-    *reason = "export directory unreadable";
-    if (!map_rva(module, module->export_rva, &exp) ||
+    for (size_t i = 0; i < count; i++) {
+        if (!g_ascii_strcasecmp(qy8_render_export_module_name(names[i]),
+                                module->name) &&
+            !qy8_render_export_by_name(exports, names[i])) {
+            needed = TRUE;
+            break;
+        }
+    }
+    if (!needed) {
+        return TRUE;
+    }
+
+    if (!map_export_rva(module, module->export_rva, 40, &exp, loaded) ||
         !read_guest_u32(exp + 20, &nfunc) ||
         !read_guest_u32(exp + 24, &nname) ||
         !read_guest_u32(exp + 28, &af_rva) ||
         !read_guest_u32(exp + 32, &an_rva) ||
-        !read_guest_u32(exp + 36, &ao_rva) || nfunc > 65536 || nname > 65536 ||
-        !map_rva(module, af_rva, &af) || !map_rva(module, an_rva, &an) ||
-        !map_rva(module, ao_rva, &ao)) {
+        !read_guest_u32(exp + 36, &ao_rva) || !nfunc || nfunc > 65536 ||
+        nname > nfunc ||
+        !rva_range_valid(module, af_rva, (size_t)nfunc * sizeof(uint32_t)) ||
+        !rva_range_valid(module, an_rva, (size_t)nname * sizeof(uint32_t)) ||
+        !rva_range_valid(module, ao_rva, (size_t)nname * sizeof(uint16_t)) ||
+        !map_export_rva(module, af_rva, (size_t)nfunc * sizeof(uint32_t), &af,
+                        loaded) ||
+        !map_export_rva(module, an_rva, (size_t)nname * sizeof(uint32_t), &an,
+                        loaded) ||
+        !map_export_rva(module, ao_rva, (size_t)nname * sizeof(uint16_t), &ao,
+                        loaded)) {
         return FALSE;
     }
+
+    name_ordinals = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     for (uint32_t i = 0; i < nname; i++) {
-        uint32_t name_rva, name_va, entry_va;
-        uint16_t ordinal_index;
+        uint32_t name_rva, name_va;
+        uint16_t ordinal;
         char name[128];
 
-        if (!read_guest_u32((uint64_t)an + i * 4, &name_rva) ||
-            !map_rva(module, name_rva, &name_va) ||
-            !read_guest_string(name_va, name, sizeof(name))) {
+        if (!read_guest_u32((uint64_t)an + i * sizeof(uint32_t), &name_rva) ||
+            !rva_range_valid(module, name_rva, 1) ||
+            !map_export_rva(module, name_rva, 1, &name_va, loaded) ||
+            !read_guest_string(name_va, name, sizeof(name)) ||
+            !read_guest_u16((uint64_t)ao + i * sizeof(uint16_t), &ordinal) ||
+            ordinal >= nfunc || g_hash_table_contains(name_ordinals, name)) {
             continue;
         }
-        if (strcmp(name, wanted)) {
-            continue;
-        }
-        /* vbase + rva is mapped only in the process that loaded the module. */
-        if (!read_guest_u16((uint64_t)ao + i * 2, &ordinal_index) ||
-            ordinal_index >= nfunc ||
-            !read_guest_u32((uint64_t)af + ordinal_index * 4, rva) ||
-            !map_rva(module, *rva, &entry_va) ||
-            !read_guest_u32(entry_va, word)) {
-            *reason = "entry point unreadable";
-            return FALSE;
-        }
-        return TRUE;
+        g_hash_table_insert(name_ordinals, g_strdup(name),
+                            GUINT_TO_POINTER((guint)ordinal + 1));
     }
-    *reason = "not exported by name";
-    return FALSE;
+
+    for (size_t i = 0; i < count; i++) {
+        Qy8RenderExport *entry;
+        gpointer ordinal_value;
+        uint32_t rva, entry_va, word;
+        guint ordinal;
+
+        if (g_ascii_strcasecmp(qy8_render_export_module_name(names[i]),
+                               module->name) ||
+            qy8_render_export_by_name(exports, names[i])) {
+            continue;
+        }
+        ordinal_value = g_hash_table_lookup(name_ordinals, names[i]);
+        if (!ordinal_value) {
+            complete = FALSE;
+            continue;
+        }
+        ordinal = GPOINTER_TO_UINT(ordinal_value) - 1;
+        if (!read_guest_u32((uint64_t)af + ordinal * sizeof(uint32_t), &rva) ||
+            !rva_range_valid(module, rva, sizeof(uint32_t)) ||
+            !map_export_rva(module, rva, sizeof(uint32_t), &entry_va, loaded) ||
+            !read_guest_u32(entry_va, &word)) {
+            complete = FALSE;
+            continue;
+        }
+        entry = g_new0(Qy8RenderExport, 1);
+        entry->name = names[i];
+        entry->base = module->vbase;
+        entry->rva = rva;
+        entry->word = word;
+        entry->index = i;
+        g_hash_table_insert(exports,
+                            GUINT_TO_POINTER(entry->base + entry->rva), entry);
+    }
+    g_hash_table_unref(name_ordinals);
+    return complete;
+}
+
+static void clear_modules(GPtrArray *modules)
+{
+    while (modules->len) {
+        Qy8RenderModule *module = g_ptr_array_index(modules, modules->len - 1);
+
+        g_ptr_array_set_size(modules, modules->len - 1);
+        g_free(module->name);
+        g_free(module);
+    }
 }
 
 gboolean qy8_render_catalog_ensure(const char *const *names, size_t count,
-                                   GHashTable *exports, GPtrArray *modules)
+                                   GHashTable *exports, GPtrArray *modules,
+                                   uint32_t process_pc)
 {
     uint32_t romhdr;
     Qy8RenderModule *egl, *gles;
+    gboolean complete = TRUE;
 
-    if (modules->len) {
-        return TRUE;
-    }
-    if (!find_romhdr(&romhdr, modules)) {
+    if (!modules->len && !find_romhdr(&romhdr, modules)) {
         return FALSE;
     }
     egl = qy8_render_module_by_name(modules, "libEGL.dll");
     gles = qy8_render_module_by_name(modules, "libGLESv2.dll");
-    for (size_t i = 0; i < count; i++) {
-        Qy8RenderModule *module =
-            g_str_has_prefix(names[i], "egl") ? egl : gles;
-        Qy8RenderExport *entry = g_new0(Qy8RenderExport, 1);
-
-        entry->name = names[i];
-        entry->base = module->vbase;
-        entry->index = i;
-        const char *reason;
-
-        if (!lookup_export(module, names[i], &entry->rva, &entry->word,
-                           &reason)) {
-            error_report_once("clarion-qy8-render: export %s from %s: %s",
-                         names[i], module->name, reason);
-            g_hash_table_remove_all(exports);
-            g_free(entry);
-            g_ptr_array_set_size(modules, 0);
-            return FALSE;
-        }
-        g_hash_table_insert(exports, GUINT_TO_POINTER(entry->base + entry->rva),
-                            entry);
+    if (!egl || !gles) {
+        clear_modules(modules);
+        return FALSE;
     }
-    return TRUE;
+    complete &= lookup_module_exports(egl, names, count, exports, FALSE);
+    complete &= lookup_module_exports(gles, names, count, exports, FALSE);
+    if (!complete && qy8_render_module_for_pc(modules, process_pc)) {
+        complete = lookup_module_exports(egl, names, count, exports, TRUE) &&
+                   lookup_module_exports(gles, names, count, exports, TRUE);
+    }
+    if (!g_hash_table_size(exports) && !complete) {
+        clear_modules(modules);
+    }
+    return complete && g_hash_table_size(exports) == count;
 }
 
 Qy8RenderExport *qy8_render_export_by_name(GHashTable *exports,

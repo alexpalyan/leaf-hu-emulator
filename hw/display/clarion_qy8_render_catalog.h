@@ -36,11 +36,13 @@ typedef struct Qy8RenderReturnSite {
 } Qy8RenderReturnSite;
 
 gboolean qy8_render_catalog_ensure(const char *const *names, size_t count,
-                                   GHashTable *exports, GPtrArray *modules);
+                                   GHashTable *exports, GPtrArray *modules,
+                                   uint32_t process_pc);
 Qy8RenderExport *qy8_render_export_by_name(GHashTable *exports,
                                            const char *name);
 Qy8RenderModule *qy8_render_module_for_pc(GPtrArray *modules, uint32_t pc);
 Qy8RenderModule *qy8_render_module_by_name(GPtrArray *modules,
                                            const char *name);
+const char *qy8_render_export_module_name(const char *name);
 
 #endif
