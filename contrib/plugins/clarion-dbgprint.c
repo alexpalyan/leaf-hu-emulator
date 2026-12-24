@@ -25,16 +25,33 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 typedef struct {
     uint32_t addr;
+    uint64_t generation;
     char *name;
 } DbgSymbol;
 
 static GHashTable *symbols;
+static GHashTable *file_symbols;
+static GPtrArray *symbol_storage;
 static FILE *output;
 static bool arm_target;
 static GMutex output_lock;
+static GMutex symbol_lock;
 static struct qemu_plugin_register *reg_arg[4];
 static struct qemu_plugin_register *reg_sp;
 static struct qemu_plugin_register *reg_lr;
+static uint32_t active_romhdr;
+static uint32_t active_signature;
+static uint64_t symbol_generation;
+static uint64_t tb_count;
+static bool active_scan_reported;
+
+/* Windows CE kernel ROMHDR slots occupy this virtual address range. */
+#define CE_KERNEL_START 0x80000000u
+#define CE_KERNEL_END   0x90000000u
+#define CE_KERNEL_STEP  0x00010000u
+#define O32_COMPRESSED  0x2000u
+#define CE_ROMHDR_SIGNATURE 0x43454345u
+#define CE_SCAN_INTERVAL 4096u
 
 typedef struct {
     const guint8 *data;
@@ -131,6 +148,7 @@ static bool coredll_exports(const Xip *xip, uint32_t addresses[3])
         name = g_strndup((const char *)xip->data + name_off,
                          strnlen((const char *)xip->data + name_off,
                                  xip->size - name_off));
+        /* CE kernel debug-print exports are provided by coredll.dll. */
         if (g_ascii_strcasecmp(name, "coredll.dll")) {
             g_free(name);
             continue;
@@ -161,7 +179,7 @@ static bool coredll_exports(const Xip *xip, uint32_t addresses[3])
                 goto section_done;
             }
             sections[j] = (XipSection){ rva, psize, dataptr,
-                                        !!(flags & 0x2000) };
+                                        !!(flags & O32_COMPRESSED) };
         }
         if (!xip_rva_offset(xip, sections, nsections, exp_rva, 40, &exp) ||
             !image_u32(xip->data, xip->size, exp + 20, &nfunc) ||
@@ -279,8 +297,12 @@ static bool load_image_symbols(const char *path)
                 for (size_t i = 0; i < G_N_ELEMENTS(wanted); i++) {
                     DbgSymbol *sym = g_new0(DbgSymbol, 1);
                     sym->addr = addresses[i];
+                    sym->generation = symbol_generation;
                     sym->name = g_strdup(wanted[i]);
+                    g_ptr_array_add(symbol_storage, sym);
                     g_hash_table_replace(symbols,
+                                         GUINT_TO_POINTER(addresses[i]), sym);
+                    g_hash_table_replace(file_symbols,
                                          GUINT_TO_POINTER(addresses[i]), sym);
                 }
                 loaded = true;
@@ -363,6 +385,266 @@ static void read_ascii(uint32_t addr, char *dst, size_t size)
         }
     }
     dst[i] = '\0';
+}
+
+static bool read_guest_u16(uint32_t addr, uint16_t *value)
+{
+    uint8_t bytes[2];
+
+    if (!read_guest(addr, bytes, sizeof(bytes))) {
+        return false;
+    }
+    *value = bytes[0] | ((uint16_t)bytes[1] << 8);
+    return true;
+}
+
+static bool add_u32(uint32_t base, uint32_t offset, uint32_t *result)
+{
+    uint64_t address = (uint64_t)base + offset;
+
+    if (address > UINT32_MAX) {
+        return false;
+    }
+    *result = address;
+    return true;
+}
+
+static bool read_loaded_exports(uint32_t romhdr, uint32_t addresses[3])
+{
+    uint32_t count = read_u32(romhdr + 0x10);
+
+    if (!count || count > 4096) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t entry, name_va, e32, vbase, vsize, exp_rva, exp_va;
+        uint16_t sections;
+        char name[96];
+
+        if (!add_u32(romhdr, 0x54 + i * 0x20, &entry) ||
+            !add_u32(entry, 0x10, &entry)) {
+            return false;
+        }
+        name_va = read_u32(entry);
+        e32 = read_u32(entry + 4);
+        if (!name_va || !e32) {
+            continue;
+        }
+        read_ascii(name_va, name, sizeof(name));
+        /* CE kernel debug-print exports are provided by coredll.dll. */
+        if (g_ascii_strcasecmp(name, "coredll.dll")) {
+            continue;
+        }
+        if (!read_guest_u16(e32, &sections) || sections > 96 ||
+            !add_u32(e32, 8, &entry)) {
+            return false;
+        }
+        vbase = read_u32(entry);
+        if (!add_u32(e32, 0x14, &entry)) {
+            return false;
+        }
+        vsize = read_u32(entry);
+        if (!add_u32(e32, E32_EXP, &entry)) {
+            return false;
+        }
+        exp_rva = read_u32(entry);
+        if (!vbase || !vsize || exp_rva > vsize || vsize - exp_rva < 40 ||
+            !add_u32(vbase, exp_rva, &exp_va)) {
+            return false;
+        }
+
+        uint32_t nfunc = read_u32(exp_va + 20);
+        uint32_t nname = read_u32(exp_va + 24);
+        uint32_t funcs_rva = read_u32(exp_va + 28);
+        uint32_t names_rva = read_u32(exp_va + 32);
+        uint32_t ords_rva = read_u32(exp_va + 36);
+        uint64_t funcs_bytes = (uint64_t)nfunc * 4;
+        uint64_t names_bytes = (uint64_t)nname * 4;
+        uint64_t ords_bytes = (uint64_t)nname * 2;
+        uint32_t funcs, names, ords;
+        bool found[3] = { false, false, false };
+
+        if (!nfunc || nfunc > 100000 || nname > nfunc ||
+            funcs_bytes > vsize || names_bytes > vsize || ords_bytes > vsize ||
+            funcs_rva > vsize - funcs_bytes ||
+            names_rva > vsize - names_bytes || ords_rva > vsize - ords_bytes ||
+            !add_u32(vbase, funcs_rva, &funcs) ||
+            !add_u32(vbase, names_rva, &names) ||
+            !add_u32(vbase, ords_rva, &ords)) {
+            return false;
+        }
+        for (uint32_t j = 0; j < nname; j++) {
+            uint32_t name_rva, name_addr, function_rva, function_addr;
+            uint16_t ordinal;
+            char export_name[128];
+
+            name_rva = read_u32(names + j * 4);
+            if (name_rva >= vsize || !add_u32(vbase, name_rva, &name_addr) ||
+                !read_guest_u16(ords + j * 2, &ordinal) || ordinal >= nfunc) {
+                continue;
+            }
+            read_ascii(name_addr, export_name, sizeof(export_name));
+            for (size_t k = 0; k < G_N_ELEMENTS(wanted); k++) {
+                if (found[k] || strcmp(export_name, wanted[k])) {
+                    continue;
+                }
+                function_rva = read_u32(funcs + ordinal * 4);
+                if (!function_rva || function_rva >= vsize ||
+                    !add_u32(vbase, function_rva, &function_addr)) {
+                    continue;
+                }
+                addresses[k] = function_addr;
+                found[k] = true;
+            }
+            if (found[0] && found[1] && found[2]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool find_active_debug_symbols(uint32_t *signature_addr,
+                                      uint32_t *romhdr,
+                                      uint32_t addresses[3])
+{
+    for (uint32_t base = CE_KERNEL_START; base < CE_KERNEL_END;
+         base += CE_KERNEL_STEP) {
+        uint32_t candidate, count, physfirst, physlast;
+        uint32_t signature_va;
+
+        if (!add_u32(base, 0x40, &signature_va) ||
+            read_u32(signature_va) != CE_ROMHDR_SIGNATURE ||
+            !add_u32(base, 0x44, &candidate)) {
+            continue;
+        }
+        candidate = read_u32(candidate);
+        if (!candidate || !add_u32(candidate, 8, &signature_va)) {
+            continue;
+        }
+        physfirst = read_u32(signature_va);
+        if (!add_u32(candidate, 0xc, &signature_va)) {
+            continue;
+        }
+        physlast = read_u32(signature_va);
+        if (!add_u32(candidate, 0x10, &signature_va)) {
+            continue;
+        }
+        count = read_u32(signature_va);
+        if (!count || count > 4096 || physfirst >= physlast ||
+            !read_loaded_exports(candidate, addresses)) {
+            continue;
+        }
+        *signature_addr = base + 0x40;
+        *romhdr = candidate;
+        return true;
+    }
+    return false;
+}
+
+static void replace_symbols_from_guest(uint32_t signature_addr,
+                                       uint32_t romhdr,
+                                       const uint32_t addresses[3])
+{
+    bool changed = false;
+
+    g_mutex_lock(&symbol_lock);
+    for (size_t i = 0; i < G_N_ELEMENTS(wanted); i++) {
+        DbgSymbol *old = g_hash_table_lookup(
+            symbols, GUINT_TO_POINTER(addresses[i]));
+        if (!old || strcmp(old->name, wanted[i])) {
+            changed = true;
+            break;
+        }
+    }
+    if (signature_addr != active_signature || romhdr != active_romhdr) {
+        changed = true;
+    }
+    active_signature = signature_addr;
+    active_romhdr = romhdr;
+    if (changed) {
+        symbol_generation++;
+        g_hash_table_remove_all(symbols);
+        for (size_t i = 0; i < G_N_ELEMENTS(wanted); i++) {
+            DbgSymbol *sym = g_new0(DbgSymbol, 1);
+            sym->addr = addresses[i];
+            sym->generation = symbol_generation;
+            sym->name = g_strdup(wanted[i]);
+            g_ptr_array_add(symbol_storage, sym);
+            g_hash_table_insert(symbols, GUINT_TO_POINTER(sym->addr), sym);
+        }
+    }
+    g_mutex_unlock(&symbol_lock);
+    if (changed) {
+        qemu_plugin_request_tb_flush();
+        fprintf(stderr,
+                "clarion-dbgprint: active guest ROMHDR %08" PRIx32
+                " at signature %08" PRIx32 " (generation %" PRIu64 ")\n",
+                romhdr, signature_addr, symbol_generation);
+        for (size_t i = 0; i < G_N_ELEMENTS(wanted); i++) {
+            fprintf(stderr, "clarion-dbgprint: active %s at %08" PRIx32 "\n",
+                    wanted[i], addresses[i]);
+        }
+    }
+}
+
+static void replace_symbols_from_images(void)
+{
+    GHashTableIter iter;
+    gpointer value;
+
+    g_mutex_lock(&symbol_lock);
+    symbol_generation++;
+    g_hash_table_remove_all(symbols);
+    g_hash_table_iter_init(&iter, file_symbols);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        const DbgSymbol *image_sym = value;
+        DbgSymbol *sym = g_new0(DbgSymbol, 1);
+
+        sym->addr = image_sym->addr;
+        sym->generation = symbol_generation;
+        sym->name = g_strdup(image_sym->name);
+        g_ptr_array_add(symbol_storage, sym);
+        g_hash_table_insert(symbols, GUINT_TO_POINTER(sym->addr), sym);
+    }
+    active_signature = 0;
+    active_romhdr = 0;
+    g_mutex_unlock(&symbol_lock);
+    qemu_plugin_request_tb_flush();
+    fprintf(stderr,
+            "clarion-dbgprint: active guest ROMHDR unavailable; "
+            "restored image symbols\n");
+}
+
+static void refresh_active_symbols(uint32_t pc)
+{
+    uint32_t signature_addr, romhdr, addresses[3] = { 0 };
+
+    if ((tb_count++ % 256) != 0) {
+        return;
+    }
+    if (active_romhdr) {
+        uint32_t signature = read_u32(active_signature);
+        uint32_t current = read_u32(active_signature + 4);
+        if (signature == CE_ROMHDR_SIGNATURE && current == active_romhdr) {
+            return;
+        }
+    } else if (pc < CE_KERNEL_START || pc >= CE_KERNEL_END) {
+        return;
+    }
+    if (find_active_debug_symbols(&signature_addr, &romhdr, addresses)) {
+        replace_symbols_from_guest(signature_addr, romhdr, addresses);
+        active_scan_reported = false;
+    } else if (!active_scan_reported) {
+        active_scan_reported = true;
+        fprintf(stderr,
+                "clarion-dbgprint: active guest ROMHDR not found; "
+                "keeping image symbols\n");
+        if (active_romhdr) {
+            replace_symbols_from_images();
+        }
+    }
 }
 
 typedef struct {
@@ -490,9 +772,12 @@ static void print_debug(unsigned int vcpu_index, void *userdata)
     }
     sp = read_reg(reg_sp);
     lr = read_reg(reg_lr);
-    if (called_from_hook(lr)) {
+    g_mutex_lock(&symbol_lock);
+    if (sym->generation != symbol_generation || called_from_hook(lr)) {
+        g_mutex_unlock(&symbol_lock);
         return;
     }
+    g_mutex_unlock(&symbol_lock);
     g_mutex_lock(&output_lock);
     skip = same_call_as_last(sym->addr, lr);
     g_mutex_unlock(&output_lock);
@@ -547,15 +832,18 @@ static void vcpu_init(unsigned int vcpu_index, void *data)
 static void tb_trans(struct qemu_plugin_tb *tb, void *userdata)
 {
     (void)userdata;
+    refresh_active_symbols((uint32_t)qemu_plugin_tb_vaddr(tb));
     size_t n = qemu_plugin_tb_n_insns(tb);
     for (size_t i = 0; i < n; i++) {
         struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
+        g_mutex_lock(&symbol_lock);
         DbgSymbol *sym = g_hash_table_lookup(
             symbols, GUINT_TO_POINTER((uint32_t)qemu_plugin_insn_vaddr(insn)));
         if (sym) {
             qemu_plugin_register_vcpu_insn_exec_cb(insn, print_debug,
                                                    QEMU_PLUGIN_CB_R_REGS, sym);
         }
+        g_mutex_unlock(&symbol_lock);
     }
 }
 
@@ -615,12 +903,9 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
             return -1;
         }
     }
-    if (!sym_path && !images->len) {
-        fprintf(stderr, "clarion-dbgprint: requires image=FILE or syms=FILE\n");
-        return -1;
-    }
-    symbols =
-        g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, free_symbol);
+    symbols = g_hash_table_new(g_direct_hash, g_direct_equal);
+    file_symbols = g_hash_table_new(g_direct_hash, g_direct_equal);
+    symbol_storage = g_ptr_array_new_with_free_func(free_symbol);
     if ((sym_path && !load_symbols(sym_path))) {
         fprintf(stderr, "clarion-dbgprint: cannot load symbols from %s\n",
                 sym_path);
@@ -630,10 +915,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         load_image_symbols(g_ptr_array_index(images, i));
     }
     if (!g_hash_table_size(symbols)) {
-        fprintf(stderr, "clarion-dbgprint: no debug-print exports found; "
-                "guest will continue without debug output\n");
-        g_ptr_array_free(images, TRUE);
-        return 0;
+        fprintf(stderr, "clarion-dbgprint: no file symbols; scanning active "
+                "guest ROMHDR\n");
     }
     {
         GHashTableIter iter;

@@ -676,6 +676,15 @@ void qemu_plugin_register_flush_cb(qemu_plugin_id_t id,
     plugin_register_cb_udata(id, QEMU_PLUGIN_EV_FLUSH, cb, userdata);
 }
 
+void qemu_plugin_request_tb_flush(void)
+{
+    CPUState *cpu;
+
+    CPU_FOREACH(cpu) {
+        queue_tb_flush(cpu);
+    }
+}
+
 static bool free_dyn_cb_arr(void *p, uint32_t h, void *userp)
 {
     g_array_free((GArray *) p, true);
