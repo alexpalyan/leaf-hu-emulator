@@ -1886,6 +1886,7 @@ static guint64 catalog_tb_count;
 static uint64_t catalog_generation;
 static uint64_t catalog_logged_generation;
 static gboolean catalog_ready;
+static gboolean egl_catalog_ready;
 static gboolean first_catalog_scan;
 
 static void json_quote(GString *s, const char *v)
@@ -1977,12 +1978,40 @@ static const char *module_for_lr(uint64_t raw, char *unknown, size_t n)
     return unknown;
 }
 
+static gboolean export_is_egl(const Qy8RenderExport *entry)
+{
+    return entry &&
+           g_str_equal(qy8_render_export_module_name(entry->name), "libEGL.dll");
+}
+
+static gboolean module_catalog_ready(GHashTable *exports, const char *module)
+{
+    gboolean found = FALSE;
+
+    for (size_t i = 0; i < G_N_ELEMENTS(required_names); i++) {
+        Qy8RenderExport *entry;
+
+        if (!g_str_equal(qy8_render_export_module_name(required_names[i]),
+                         module)) {
+            continue;
+        }
+        found = TRUE;
+        entry = qy8_render_export_by_name(exports, required_names[i]);
+        if (!entry) {
+            return FALSE;
+        }
+    }
+    return found;
+}
+
 static const Qy8RenderExport *find_export(uint32_t pc)
 {
-    const Qy8RenderExport *x = catalog_ready
-                                   ? g_hash_table_lookup(export_map,
-                                                         GUINT_TO_POINTER(pc))
-                                   : NULL;
+    const Qy8RenderExport *x = g_hash_table_lookup(export_map,
+                                                   GUINT_TO_POINTER(pc));
+
+    if (x && !catalog_ready && !(egl_catalog_ready && export_is_egl(x))) {
+        x = NULL;
+    }
     if (x && x->generation != catalog_generation) {
         x = NULL;
     }
@@ -3955,11 +3984,25 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
         if (generation != catalog_generation) {
             catalog_generation = generation;
             export_words_checked = FALSE;
+            egl_catalog_ready = FALSE;
             g_hash_table_remove_all(dynamic_exports);
         }
         catalog_ready = complete;
+        egl_catalog_ready = module_catalog_ready(export_map, "libEGL.dll");
     }
     pc_module = qy8_render_module_for_pc(export_modules, tb_pc);
+    if (egl_catalog_ready) {
+        for (size_t i = 0; i < G_N_ELEMENTS(required_names); i++) {
+            Qy8RenderExport *entry;
+
+            if (!g_str_equal(qy8_render_export_module_name(required_names[i]),
+                             "libEGL.dll")) {
+                continue;
+            }
+            entry = qy8_render_export_by_name(export_map, required_names[i]);
+            entry->dispatch = render_dispatch_lookup(entry->name);
+        }
+    }
     if (catalog_ready && pc_module) {
         for (size_t i = 0; i < G_N_ELEMENTS(required_names); i++) {
             Qy8RenderExport *entry =
