@@ -928,9 +928,11 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
         STATUS_FRAME_SHIFT = 12,
     };
     uint32_t ready, render_dva, dataset_dva, rtdata_dva, list_dva;
-    uint32_t render_dataset, render_rtdata, render_list, flags;
-    uint32_t rtdata_render, status, count, access_dva, lock_before;
+    uint32_t render_dataset = 0, render_rtdata = 0, render_list = 0, flags = 0;
+    uint32_t rtdata_render = 0, status, count, access_dva, lock_before;
     uint32_t list_access, list_count, src_count;
+    bool have_render_dataset, have_render_rtdata, have_render_list;
+    bool have_flags, have_rtdata_render;
 
     if (size != SGX_B2_CMDTA_SIZE || cmdta > UINT32_MAX - CMDTA_READY) {
         sgx_b2_skip(kick, "complete_invalid_cmdta_size", cmdta);
@@ -950,17 +952,41 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
         sgx_b2_skip(kick, "complete_cmdta_fields_unmapped", cmdta);
         return false;
     }
-    if (!sgx_b2_read32(pd, render_dva + HRD_DATASET, &render_dataset,
-                       NULL) ||
-        !sgx_b2_read32(pd, render_dva + HRD_RTDATA, &render_rtdata,
-                       NULL) ||
-        !sgx_b2_read32(pd, render_dva + HRD_DST_LIST, &render_list,
-                       NULL) ||
-        !sgx_b2_read32(pd, render_dva + HRD_FLAGS, &flags, NULL) ||
+    have_render_dataset = sgx_b2_read32(
+        pd, render_dva + HRD_DATASET, &render_dataset, NULL);
+    have_render_rtdata = sgx_b2_read32(
+        pd, render_dva + HRD_RTDATA, &render_rtdata, NULL);
+    have_render_list = sgx_b2_read32(
+        pd, render_dva + HRD_DST_LIST, &render_list, NULL);
+    have_flags = sgx_b2_read32(pd, render_dva + HRD_FLAGS, &flags, NULL);
+    have_rtdata_render = sgx_b2_read32(
+        pd, rtdata_dva + RTDATA_RENDER_DETAILS, &rtdata_render, NULL);
+    if (!have_render_dataset || !have_render_rtdata || !have_render_list ||
+        !have_flags || !have_rtdata_render ||
         render_dataset != dataset_dva || render_rtdata != rtdata_dva ||
-        render_list != list_dva ||
-        !sgx_b2_read32(pd, rtdata_dva + RTDATA_RENDER_DETAILS,
-                       &rtdata_render, NULL) || rtdata_render != render_dva) {
+        render_list != list_dva || rtdata_render != render_dva) {
+        sgx_fprintf("{\"kind\":\"complete_layout_guard\",\"kick\":%u,"
+                    "\"cmdta\":\"0x%08x\","
+                    "\"cmdta_render\":\"0x%08x\","
+                    "\"cmdta_dataset\":\"0x%08x\","
+                    "\"cmdta_rtdata\":\"0x%08x\","
+                    "\"cmdta_dst_list\":\"0x%08x\","
+                    "\"render_dataset_ok\":%s,"
+                    "\"render_dataset\":\"0x%08x\","
+                    "\"render_rtdata_ok\":%s,"
+                    "\"render_rtdata\":\"0x%08x\","
+                    "\"render_list_ok\":%s,"
+                    "\"render_list\":\"0x%08x\","
+                    "\"render_flags_ok\":%s,"
+                    "\"render_flags\":\"0x%08x\","
+                    "\"rtdata_render_ok\":%s,"
+                    "\"rtdata_render\":\"0x%08x\"}\n",
+                    kick, cmdta, render_dva, dataset_dva, rtdata_dva, list_dva,
+                    have_render_dataset ? "true" : "false", render_dataset,
+                    have_render_rtdata ? "true" : "false", render_rtdata,
+                    have_render_list ? "true" : "false", render_list,
+                    have_flags ? "true" : "false", flags,
+                    have_rtdata_render ? "true" : "false", rtdata_render);
         sgx_b2_skip(kick, "complete_live_layout_mismatch", render_dva);
         return false;
     }
