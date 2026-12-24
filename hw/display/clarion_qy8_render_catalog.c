@@ -4,6 +4,13 @@
 #include "qemu/error-report.h"
 #include "clarion_qy8_render_catalog.h"
 
+static uint32_t active_signature;
+static uint32_t active_romhdr;
+static uint64_t catalog_generation;
+static gboolean catalog_complete;
+static gboolean no_romhdr_reported;
+static uint32_t export_failure_reported_romhdr;
+
 static gboolean read_guest(uint64_t address, size_t size, GByteArray *bytes)
 {
     return qemu_plugin_read_memory_vaddr(address, bytes, size) &&
@@ -171,37 +178,58 @@ Qy8RenderModule *qy8_render_module_for_pc(GPtrArray *modules, uint32_t pc)
     return NULL;
 }
 
-static gboolean find_romhdr(uint32_t *romhdr, GPtrArray *modules)
+static gboolean modules_from_romhdr(uint32_t candidate, GPtrArray *modules)
+{
+    Qy8RenderModule *egl, *gles, *aui, *gdisubgl;
+
+    egl = find_module(candidate, "libEGL.dll");
+    gles = find_module(candidate, "libGLESv2.dll");
+    aui = find_module(candidate, "auirtdll.dll");
+    gdisubgl = find_module(candidate, "GdiSubGL.dll");
+    if (!egl || !gles || !aui) {
+        g_free(egl ? egl->name : NULL);
+        g_free(egl);
+        g_free(gles ? gles->name : NULL);
+        g_free(gles);
+        g_free(aui ? aui->name : NULL);
+        g_free(aui);
+        g_free(gdisubgl ? gdisubgl->name : NULL);
+        g_free(gdisubgl);
+        return FALSE;
+    }
+    g_ptr_array_add(modules, egl);
+    g_ptr_array_add(modules, gles);
+    g_ptr_array_add(modules, aui);
+    if (gdisubgl) {
+        g_ptr_array_add(modules, gdisubgl);
+    }
+    return TRUE;
+}
+
+static gboolean find_romhdr(uint32_t *romhdr, uint32_t *signature_addr,
+                            GPtrArray *modules)
 {
     for (uint32_t base = 0x80000000; base < 0x90000000; base += 0x10000) {
-        uint32_t signature, candidate, count;
-        Qy8RenderModule *egl, *gles, *aui, *gdisubgl;
+        uint32_t signature, candidate, count, physfirst, physlast;
 
         if (!read_guest_u32((uint64_t)base + 0x40, &signature) ||
             signature != 0x43454345 ||
             !read_guest_u32((uint64_t)base + 0x44, &candidate) ||
             !read_guest_u32((uint64_t)candidate + 0x10, &count) || !count ||
-            count > 4096) {
+            count > 4096 ||
+            !read_guest_u32((uint64_t)candidate + 8, &physfirst) ||
+            !read_guest_u32((uint64_t)candidate + 0xc, &physlast) ||
+            physfirst >= physlast) {
             continue;
         }
-        egl = find_module(candidate, "libEGL.dll");
-        gles = find_module(candidate, "libGLESv2.dll");
-        aui = find_module(candidate, "auirtdll.dll");
-        gdisubgl = find_module(candidate, "GdiSubGL.dll");
-        if (egl && gles && aui) {
+        if (modules_from_romhdr(candidate, modules)) {
             *romhdr = candidate;
-            g_ptr_array_add(modules, egl);
-            g_ptr_array_add(modules, gles);
-            g_ptr_array_add(modules, aui);
-            if (gdisubgl) {
-                g_ptr_array_add(modules, gdisubgl);
-            }
+            *signature_addr = base + 0x40;
+            error_report("clarion-qy8-render: active ROMHDR 0x%08x "
+                         "signature at 0x%08x",
+                         candidate, base + 0x40);
             return TRUE;
         }
-        g_free(egl);
-        g_free(gles);
-        g_free(aui);
-        g_free(gdisubgl);
     }
     return FALSE;
 }
@@ -322,6 +350,7 @@ static gboolean lookup_module_exports(
         entry->rva = rva;
         entry->word = word;
         entry->index = i;
+        entry->generation = catalog_generation;
         g_hash_table_insert(exports,
                             GUINT_TO_POINTER(entry->base + entry->rva), entry);
     }
@@ -342,31 +371,95 @@ static void clear_modules(GPtrArray *modules)
 
 gboolean qy8_render_catalog_ensure(const char *const *names, size_t count,
                                    GHashTable *exports, GPtrArray *modules,
-                                   uint32_t process_pc)
+                                   uint32_t process_pc,
+                                   uint64_t *generation)
 {
-    uint32_t romhdr;
+    uint32_t romhdr = 0, signature_addr = 0, current_signature, current_romhdr;
     Qy8RenderModule *egl, *gles;
     gboolean complete = TRUE;
 
-    if (!modules->len && !find_romhdr(&romhdr, modules)) {
-        return FALSE;
+    if (active_signature &&
+        read_guest_u32(active_signature, &current_signature) &&
+        read_guest_u32((uint64_t)active_signature + 4, &current_romhdr) &&
+        current_signature == 0x43454345 && current_romhdr == active_romhdr) {
+        romhdr = active_romhdr;
+        if (!modules->len && !modules_from_romhdr(romhdr, modules)) {
+            catalog_complete = FALSE;
+            if (generation) {
+                *generation = catalog_generation;
+            }
+            return FALSE;
+        }
+        if (catalog_complete) {
+            if (generation) {
+                *generation = catalog_generation;
+            }
+            return TRUE;
+        }
+    } else {
+        if (active_signature || active_romhdr) {
+            g_hash_table_remove_all(exports);
+            clear_modules(modules);
+            active_signature = 0;
+            active_romhdr = 0;
+            catalog_complete = FALSE;
+            catalog_generation++;
+        }
+        if (!find_romhdr(&romhdr, &signature_addr, modules)) {
+            if (!no_romhdr_reported) {
+                no_romhdr_reported = TRUE;
+                error_report("clarion-qy8-render: active guest ROMHDR not "
+                             "found; keeping existing image catalog path");
+            }
+            if (generation) {
+                *generation = catalog_generation;
+            }
+            return FALSE;
+        }
+        active_signature = signature_addr;
+        active_romhdr = romhdr;
+        no_romhdr_reported = FALSE;
+        catalog_generation++;
     }
     egl = qy8_render_module_by_name(modules, "libEGL.dll");
     gles = qy8_render_module_by_name(modules, "libGLESv2.dll");
     if (!egl || !gles) {
         clear_modules(modules);
+        catalog_complete = FALSE;
+        if (generation) {
+            *generation = catalog_generation;
+        }
         return FALSE;
     }
-    complete &= lookup_module_exports(egl, names, count, exports, FALSE);
-    complete &= lookup_module_exports(gles, names, count, exports, FALSE);
-    if (!complete && qy8_render_module_for_pc(modules, process_pc)) {
-        complete = lookup_module_exports(egl, names, count, exports, TRUE) &&
-                   lookup_module_exports(gles, names, count, exports, TRUE);
+    gboolean egl_loaded =
+        lookup_module_exports(egl, names, count, exports, TRUE);
+    gboolean gles_loaded =
+        lookup_module_exports(gles, names, count, exports, TRUE);
+    complete = egl_loaded && gles_loaded;
+    gboolean egl_image = FALSE, gles_image = FALSE;
+    if (!complete) {
+        egl_image = lookup_module_exports(egl, names, count, exports, FALSE);
+        gles_image = lookup_module_exports(gles, names, count, exports, FALSE);
+        complete = egl_image && gles_image;
     }
+    if (!complete && export_failure_reported_romhdr != active_romhdr) {
+        export_failure_reported_romhdr = active_romhdr;
+        error_report("clarion-qy8-render: exports incomplete for active "
+                     "ROMHDR 0x%08x (loaded EGL=%d GLES=%d, image EGL=%d "
+                     "GLES=%d, found=%u/%zu; bases EGL=0x%08x GLES=0x%08x)",
+                     active_romhdr, egl_loaded, gles_loaded, egl_image,
+                     gles_image, g_hash_table_size(exports), count,
+                     egl->vbase, gles->vbase);
+    }
+    (void)process_pc;
     if (!g_hash_table_size(exports) && !complete) {
         clear_modules(modules);
     }
-    return complete && g_hash_table_size(exports) == count;
+    catalog_complete = complete && g_hash_table_size(exports) == count;
+    if (generation) {
+        *generation = catalog_generation;
+    }
+    return catalog_complete;
 }
 
 Qy8RenderExport *qy8_render_export_by_name(GHashTable *exports,

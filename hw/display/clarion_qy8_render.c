@@ -1883,8 +1883,10 @@ static GHashTable *export_map, *return_map;
 static GPtrArray *export_modules;
 static gboolean export_words_checked;
 static guint64 catalog_tb_count;
-static gboolean catalog_logged;
+static uint64_t catalog_generation;
+static uint64_t catalog_logged_generation;
 static gboolean catalog_ready;
+static gboolean first_catalog_scan;
 
 static void json_quote(GString *s, const char *v)
 {
@@ -1980,8 +1982,14 @@ static const Qy8RenderExport *find_export(uint32_t pc)
                                    ? g_hash_table_lookup(export_map,
                                                          GUINT_TO_POINTER(pc))
                                    : NULL;
+    if (x && x->generation != catalog_generation) {
+        x = NULL;
+    }
     if (!x) {
         x = g_hash_table_lookup(dynamic_exports, GUINT_TO_POINTER(pc));
+        if (x && x->generation != catalog_generation) {
+            x = NULL;
+        }
     }
     return x;
 }
@@ -2858,6 +2866,9 @@ static void process_entry(unsigned int cpu, const Qy8RenderExport *function)
     uint32_t ttbr = 0;
     uint32_t pc_word = 0;
 
+    if (function->generation != catalog_generation) {
+        return;
+    }
     check_all_export_words();
     if (!read_entry_registers(cpu, function, registers, &stack_pointer,
                               &link_register, &ttbr)) {
@@ -2917,7 +2928,11 @@ static void process_entry(unsigned int cpu, const Qy8RenderExport *function)
 
 static void entry_cb(unsigned int cpu, void *userdata)
 {
-    process_entry(cpu, userdata);
+    const Qy8RenderExport *function = userdata;
+
+    if (function->generation == catalog_generation) {
+        process_entry(cpu, function);
+    }
 }
 static gboolean callsite_valid(const Qy8RenderReturnSite *site)
 {
@@ -2958,6 +2973,7 @@ static void handle_return_eglgetprocaddress(GString *event,
             x->word = word;
             x->index = G_MAXSIZE;
             x->dispatch = dispatch;
+            x->generation = catalog_generation;
             g_hash_table_replace(dynamic_exports, GUINT_TO_POINTER(va), x);
         }
     }
@@ -3273,6 +3289,12 @@ static void return_cb(unsigned int cpu, void *userdata)
     }
     for (gint i = (gint)pending->len - 1; i >= 0; --i) {
         Pending *pending_call = g_ptr_array_index(pending, i);
+
+        if (pending_call->fn->generation != catalog_generation) {
+            g_ptr_array_remove_index(pending, i);
+            g_free(pending_call);
+            continue;
+        }
 
         if (pending_call->return_pc != site->site ||
             pending_call->sp != stack_pointer || pending_call->ttbr != ttbr) {
@@ -3908,17 +3930,35 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
 {
     (void)userdata;
     uint32_t tb_pc = (uint32_t)qemu_plugin_tb_vaddr(tb);
-    Qy8RenderModule *pc_module =
-        qy8_render_module_for_pc(export_modules, tb_pc);
-    gboolean process_retry = pc_module != NULL;
-    gboolean scheduled_retry = catalog_tb_count++ % 256 == 0;
+    uint64_t tb_index = catalog_tb_count++;
+    gboolean in_ce_range = tb_pc >= 0x80000000u && tb_pc < 0x90000000u;
+    gboolean scheduled_retry = tb_index % 256 == 0;
+    gboolean should_check;
+    Qy8RenderModule *pc_module;
 
-    if (!catalog_ready &&
-        ((!export_modules->len && scheduled_retry) ||
-         (export_modules->len && (process_retry || scheduled_retry))) &&
-        qy8_render_catalog_ensure(required_names, G_N_ELEMENTS(required_names),
-                                  export_map, export_modules, tb_pc)) {
-        catalog_ready = TRUE;
+    if (!first_catalog_scan && !export_modules->len && in_ce_range) {
+        first_catalog_scan = TRUE;
+        should_check = TRUE;
+    } else if (catalog_ready || export_modules->len) {
+        should_check = scheduled_retry;
+    } else {
+        should_check = scheduled_retry;
+    }
+    if (should_check) {
+        uint64_t generation = catalog_generation;
+        gboolean complete = qy8_render_catalog_ensure(
+            required_names, G_N_ELEMENTS(required_names), export_map,
+            export_modules, tb_pc, &generation);
+
+        if (generation != catalog_generation) {
+            catalog_generation = generation;
+            export_words_checked = FALSE;
+            g_hash_table_remove_all(dynamic_exports);
+        }
+        catalog_ready = complete;
+    }
+    pc_module = qy8_render_module_for_pc(export_modules, tb_pc);
+    if (catalog_ready && pc_module) {
         for (size_t i = 0; i < G_N_ELEMENTS(required_names); i++) {
             Qy8RenderExport *entry =
                 qy8_render_export_by_name(export_map, required_names[i]);
@@ -3926,8 +3966,8 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
             entry->index = i;
             entry->dispatch = render_dispatch_lookup(entry->name);
         }
-        if (!catalog_logged) {
-            catalog_logged = TRUE;
+        if (catalog_logged_generation != catalog_generation) {
+            catalog_logged_generation = catalog_generation;
             emit_export_catalog();
         }
     }
@@ -4084,8 +4124,7 @@ int clarion_qy8_render_install(qemu_plugin_id_t id, const qemu_info_t *info,
                      dump_directory);
         return -1;
     }
-    export_map =
-        g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    export_map = g_hash_table_new(g_direct_hash, g_direct_equal);
     return_map =
         g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
     export_modules = g_ptr_array_new();
@@ -4093,8 +4132,7 @@ int clarion_qy8_render_install(qemu_plugin_id_t id, const qemu_info_t *info,
         g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     pending = g_ptr_array_new();
     processes = g_hash_table_new(g_direct_hash, g_direct_equal);
-    dynamic_exports =
-        g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    dynamic_exports = g_hash_table_new(g_direct_hash, g_direct_equal);
     qemu_plugin_register_vcpu_tb_trans_cb(id, tb_trans_cb, NULL);
     qemu_plugin_register_atexit_cb(id, plugin_exit, NULL);
     return 0;
