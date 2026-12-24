@@ -1955,8 +1955,9 @@ static void emit_export_catalog(void)
         g_string_append(s, "{\"name\":");
         json_quote(s, entry->name);
         g_string_append_printf(
-            s, ",\"va\":\"0x%08x\",\"rva\":\"0x%08x\",\"word\":\"0x%08x\"}",
-            entry->base + entry->rva, entry->rva, entry->word);
+            s, ",\"va\":\"0x%08x\",\"rva\":\"0x%08x\",\"word\":\"0x%08x\",\"word_valid\":%s}",
+            entry->base + entry->rva, entry->rva, entry->word,
+            entry->word_valid ? "true" : "false");
     }
     g_string_append(s, "]}");
     emit(s);
@@ -3935,14 +3936,15 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
     gboolean scheduled_retry = tb_index % 256 == 0;
     gboolean should_check;
     Qy8RenderModule *pc_module;
+    gboolean process_retry;
 
+    pc_module = qy8_render_module_for_pc(export_modules, tb_pc);
+    process_retry = pc_module != NULL;
     if (!first_catalog_scan && !export_modules->len && in_ce_range) {
         first_catalog_scan = TRUE;
         should_check = TRUE;
-    } else if (catalog_ready || export_modules->len) {
-        should_check = scheduled_retry;
     } else {
-        should_check = scheduled_retry;
+        should_check = scheduled_retry || (!catalog_ready && process_retry);
     }
     if (should_check) {
         uint64_t generation = catalog_generation;
@@ -3982,8 +3984,22 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
             uint32_t word = 0;
             if (z >= 4) {
                 memcpy(&word, data, 4);
+            } else {
+                GByteArray *code = g_byte_array_new();
+                if (read_mem(pc, 4, code) && code->len == 4) {
+                    memcpy(&word, code->data, 4);
+                    z = 4;
+                }
+                g_byte_array_unref(code);
             }
-            if (z < 4 || word != fn->word) {
+            Qy8RenderExport *entry = (Qy8RenderExport *)fn;
+            if (!entry->word_valid && z >= 4) {
+                entry->word = word;
+                entry->word_valid = TRUE;
+            }
+            if (!entry->word_valid) {
+                /* Wait for an execution context that can read this code page. */
+            } else if (z < 4 || word != entry->word) {
                 emit_invalid("translation_export_word", pc, fn->word, word);
             } else {
                 enum qemu_plugin_cb_flags flags =
@@ -4105,6 +4121,7 @@ static void plugin_exit(void *userdata)
         fclose(out);
         out = NULL;
     }
+    qy8_render_catalog_cleanup();
 }
 
 int clarion_qy8_render_install(qemu_plugin_id_t id, const qemu_info_t *info,
@@ -4124,6 +4141,8 @@ int clarion_qy8_render_install(qemu_plugin_id_t id, const qemu_info_t *info,
                      dump_directory);
         return -1;
     }
+    /* Callback userdata can outlive a catalog generation; the catalog owns
+     * entry lifetimes until plugin_exit instead of freeing map values. */
     export_map = g_hash_table_new(g_direct_hash, g_direct_equal);
     return_map =
         g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);

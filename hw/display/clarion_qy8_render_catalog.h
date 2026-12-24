@@ -9,6 +9,7 @@ typedef struct Qy8RenderExport {
     const struct Qy8RenderDispatch *dispatch;
     uint32_t rva;
     uint32_t word;
+    gboolean word_valid;
     uint32_t base;
     size_t index;
     uint64_t generation;
@@ -42,6 +43,7 @@ gboolean qy8_render_catalog_ensure(const char *const *names, size_t count,
                                    uint64_t *generation);
 Qy8RenderExport *qy8_render_export_by_name(GHashTable *exports,
                                            const char *name);
+void qy8_render_catalog_cleanup(void);
 Qy8RenderModule *qy8_render_module_for_pc(GPtrArray *modules, uint32_t pc);
 Qy8RenderModule *qy8_render_module_by_name(GPtrArray *modules,
                                            const char *name);

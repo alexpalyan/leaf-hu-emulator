@@ -9,7 +9,7 @@ static uint32_t active_romhdr;
 static uint64_t catalog_generation;
 static gboolean catalog_complete;
 static gboolean no_romhdr_reported;
-static uint32_t export_failure_reported_romhdr;
+static GPtrArray *export_history;
 
 static gboolean read_guest(uint64_t address, size_t size, GByteArray *bytes)
 {
@@ -310,8 +310,10 @@ static gboolean lookup_module_exports(
 
         if (!read_guest_u32((uint64_t)an + i * sizeof(uint32_t), &name_rva) ||
             !rva_range_valid(module, name_rva, 1) ||
-            !map_export_rva(module, name_rva, 1, &name_va, loaded) ||
-            !read_guest_string(name_va, name, sizeof(name)) ||
+            !map_export_rva(module, name_rva, 1, &name_va, loaded)) {
+            continue;
+        }
+        if (!read_guest_string(name_va, name, sizeof(name)) ||
             !read_guest_u16((uint64_t)ao + i * sizeof(uint16_t), &ordinal) ||
             ordinal >= nfunc || g_hash_table_contains(name_ordinals, name)) {
             continue;
@@ -323,7 +325,7 @@ static gboolean lookup_module_exports(
     for (size_t i = 0; i < count; i++) {
         Qy8RenderExport *entry;
         gpointer ordinal_value;
-        uint32_t rva, entry_va, word;
+        uint32_t rva = 0, entry_va = 0, word = 0;
         guint ordinal;
 
         if (g_ascii_strcasecmp(qy8_render_export_module_name(names[i]),
@@ -337,10 +339,13 @@ static gboolean lookup_module_exports(
             continue;
         }
         ordinal = GPOINTER_TO_UINT(ordinal_value) - 1;
-        if (!read_guest_u32((uint64_t)af + ordinal * sizeof(uint32_t), &rva) ||
-            !rva_range_valid(module, rva, sizeof(uint32_t)) ||
-            !map_export_rva(module, rva, sizeof(uint32_t), &entry_va, loaded) ||
-            !read_guest_u32(entry_va, &word)) {
+        gboolean function_rva_valid =
+            read_guest_u32((uint64_t)af + ordinal * sizeof(uint32_t), &rva) &&
+            rva_range_valid(module, rva, sizeof(uint32_t));
+        gboolean function_mapped = function_rva_valid &&
+            map_export_rva(module, rva, sizeof(uint32_t), &entry_va, loaded);
+        gboolean word_read = function_mapped && read_guest_u32(entry_va, &word);
+        if (!function_rva_valid || !function_mapped) {
             complete = FALSE;
             continue;
         }
@@ -349,10 +354,15 @@ static gboolean lookup_module_exports(
         entry->base = module->vbase;
         entry->rva = rva;
         entry->word = word;
+        entry->word_valid = word_read;
         entry->index = i;
         entry->generation = catalog_generation;
         g_hash_table_insert(exports,
                             GUINT_TO_POINTER(entry->base + entry->rva), entry);
+        if (!export_history) {
+            export_history = g_ptr_array_new_with_free_func(g_free);
+        }
+        g_ptr_array_add(export_history, entry);
     }
     g_hash_table_unref(name_ordinals);
     return complete;
@@ -442,16 +452,6 @@ gboolean qy8_render_catalog_ensure(const char *const *names, size_t count,
         gles_image = lookup_module_exports(gles, names, count, exports, FALSE);
         complete = egl_image && gles_image;
     }
-    if (!complete && export_failure_reported_romhdr != active_romhdr) {
-        export_failure_reported_romhdr = active_romhdr;
-        error_report("clarion-qy8-render: exports incomplete for active "
-                     "ROMHDR 0x%08x (loaded EGL=%d GLES=%d, image EGL=%d "
-                     "GLES=%d, found=%u/%zu; bases EGL=0x%08x GLES=0x%08x)",
-                     active_romhdr, egl_loaded, gles_loaded, egl_image,
-                     gles_image, g_hash_table_size(exports), count,
-                     egl->vbase, gles->vbase);
-    }
-    (void)process_pc;
     if (!g_hash_table_size(exports) && !complete) {
         clear_modules(modules);
     }
@@ -477,4 +477,9 @@ Qy8RenderExport *qy8_render_export_by_name(GHashTable *exports,
         }
     }
     return NULL;
+}
+
+void qy8_render_catalog_cleanup(void)
+{
+    g_clear_pointer(&export_history, g_ptr_array_unref);
 }
