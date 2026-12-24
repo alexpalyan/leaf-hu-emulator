@@ -39,7 +39,6 @@ typedef struct Qy8RenderReturnSite {
 
 gboolean qy8_render_catalog_ensure(const char *const *names, size_t count,
                                    GHashTable *exports, GPtrArray *modules,
-                                   uint32_t process_pc,
                                    uint64_t *generation);
 Qy8RenderExport *qy8_render_export_by_name(GHashTable *exports,
                                            const char *name);

@@ -45,8 +45,11 @@ static uint64_t symbol_generation;
 static uint64_t tb_count;
 static bool active_scan_reported;
 
-#define CE_VA_START 0x80000000u
-#define CE_VA_END   0x90000000u
+/* Windows CE kernel ROMHDR slots occupy this virtual address range. */
+#define CE_KERNEL_START 0x80000000u
+#define CE_KERNEL_END   0x90000000u
+#define CE_KERNEL_STEP  0x00010000u
+#define O32_COMPRESSED  0x2000u
 #define CE_ROMHDR_SIGNATURE 0x43454345u
 #define CE_SCAN_INTERVAL 4096u
 
@@ -145,6 +148,7 @@ static bool coredll_exports(const Xip *xip, uint32_t addresses[3])
         name = g_strndup((const char *)xip->data + name_off,
                          strnlen((const char *)xip->data + name_off,
                                  xip->size - name_off));
+        /* CE kernel debug-print exports are provided by coredll.dll. */
         if (g_ascii_strcasecmp(name, "coredll.dll")) {
             g_free(name);
             continue;
@@ -175,7 +179,7 @@ static bool coredll_exports(const Xip *xip, uint32_t addresses[3])
                 goto section_done;
             }
             sections[j] = (XipSection){ rva, psize, dataptr,
-                                        !!(flags & 0x2000) };
+                                        !!(flags & O32_COMPRESSED) };
         }
         if (!xip_rva_offset(xip, sections, nsections, exp_rva, 40, &exp) ||
             !image_u32(xip->data, xip->size, exp + 20, &nfunc) ||
@@ -427,6 +431,7 @@ static bool read_loaded_exports(uint32_t romhdr, uint32_t addresses[3])
             continue;
         }
         read_ascii(name_va, name, sizeof(name));
+        /* CE kernel debug-print exports are provided by coredll.dll. */
         if (g_ascii_strcasecmp(name, "coredll.dll")) {
             continue;
         }
@@ -504,7 +509,8 @@ static bool find_active_debug_symbols(uint32_t *signature_addr,
                                       uint32_t *romhdr,
                                       uint32_t addresses[3])
 {
-    for (uint32_t base = CE_VA_START; base < CE_VA_END; base += 0x10000) {
+    for (uint32_t base = CE_KERNEL_START; base < CE_KERNEL_END;
+         base += CE_KERNEL_STEP) {
         uint32_t candidate, count, physfirst, physlast;
         uint32_t signature_va;
 
@@ -571,6 +577,7 @@ static void replace_symbols_from_guest(uint32_t signature_addr,
     }
     g_mutex_unlock(&symbol_lock);
     if (changed) {
+        qemu_plugin_request_tb_flush();
         fprintf(stderr,
                 "clarion-dbgprint: active guest ROMHDR %08" PRIx32
                 " at signature %08" PRIx32 " (generation %" PRIu64 ")\n",
@@ -604,6 +611,7 @@ static void replace_symbols_from_images(void)
     active_signature = 0;
     active_romhdr = 0;
     g_mutex_unlock(&symbol_lock);
+    qemu_plugin_request_tb_flush();
     fprintf(stderr,
             "clarion-dbgprint: active guest ROMHDR unavailable; "
             "restored image symbols\n");
@@ -622,7 +630,7 @@ static void refresh_active_symbols(uint32_t pc)
         if (signature == CE_ROMHDR_SIGNATURE && current == active_romhdr) {
             return;
         }
-    } else if (pc < CE_VA_START || pc >= CE_VA_END) {
+    } else if (pc < CE_KERNEL_START || pc >= CE_KERNEL_END) {
         return;
     }
     if (find_active_debug_symbols(&signature_addr, &romhdr, addresses)) {
@@ -895,10 +903,6 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
             return -1;
         }
     }
-    if (!sym_path && !images->len) {
-        fprintf(stderr, "clarion-dbgprint: requires image=FILE or syms=FILE\n");
-        return -1;
-    }
     symbols = g_hash_table_new(g_direct_hash, g_direct_equal);
     file_symbols = g_hash_table_new(g_direct_hash, g_direct_equal);
     symbol_storage = g_ptr_array_new_with_free_func(free_symbol);
@@ -911,10 +915,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         load_image_symbols(g_ptr_array_index(images, i));
     }
     if (!g_hash_table_size(symbols)) {
-        fprintf(stderr, "clarion-dbgprint: no debug-print exports found; "
-                "guest will continue without debug output\n");
-        g_ptr_array_free(images, TRUE);
-        return 0;
+        fprintf(stderr, "clarion-dbgprint: no file symbols; scanning active "
+                "guest ROMHDR\n");
     }
     {
         GHashTableIter iter;

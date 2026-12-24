@@ -4,6 +4,12 @@
 #include "qemu/error-report.h"
 #include "clarion_qy8_render_catalog.h"
 
+#define O32_COMPRESSED 0x2000u
+/* Windows CE kernel ROMHDR slots occupy this virtual address range. */
+#define CE_KERNEL_START 0x80000000u
+#define CE_KERNEL_END   0x90000000u
+#define CE_KERNEL_STEP  0x00010000u
+
 static uint32_t active_signature;
 static uint32_t active_romhdr;
 static uint64_t catalog_generation;
@@ -89,7 +95,7 @@ static gboolean map_rva(const Qy8RenderModule *module, uint32_t rva,
             !read_guest_u32(section + 20, &flags)) {
             continue;
         }
-        if (rva < section_rva || (flags & 0x2000) || !data_va) {
+        if (rva < section_rva || (flags & O32_COMPRESSED) || !data_va) {
             continue;
         }
         offset = (uint64_t)rva - section_rva;
@@ -209,7 +215,8 @@ static gboolean modules_from_romhdr(uint32_t candidate, GPtrArray *modules)
 static gboolean find_romhdr(uint32_t *romhdr, uint32_t *signature_addr,
                             GPtrArray *modules)
 {
-    for (uint32_t base = 0x80000000; base < 0x90000000; base += 0x10000) {
+    for (uint32_t base = CE_KERNEL_START; base < CE_KERNEL_END;
+         base += CE_KERNEL_STEP) {
         uint32_t signature, candidate, count, physfirst, physlast;
 
         if (!read_guest_u32((uint64_t)base + 0x40, &signature) ||
@@ -381,7 +388,6 @@ static void clear_modules(GPtrArray *modules)
 
 gboolean qy8_render_catalog_ensure(const char *const *names, size_t count,
                                    GHashTable *exports, GPtrArray *modules,
-                                   uint32_t process_pc,
                                    uint64_t *generation)
 {
     uint32_t romhdr = 0, signature_addr = 0, current_signature, current_romhdr;

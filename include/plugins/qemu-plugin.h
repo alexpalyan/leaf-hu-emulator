@@ -84,11 +84,14 @@ typedef uint64_t qemu_plugin_id_t;
  * version 7:
  * - add userdata to all plugin callbacks, allowing maintenance of state
  *   externally, and easing interfacing with other languages.
+ *
+ * version 8:
+ * - add qemu_plugin_request_tb_flush
  */
 
 extern QEMU_PLUGIN_EXPORT int qemu_plugin_version;
 
-#define QEMU_PLUGIN_VERSION 7
+#define QEMU_PLUGIN_VERSION 8
 
 /**
  * struct qemu_info_t - system information for plugins
@@ -986,6 +989,15 @@ QEMU_PLUGIN_API
 void qemu_plugin_register_flush_cb(qemu_plugin_id_t id,
                                    qemu_plugin_udata_cb_t cb,
                                    void *userdata);
+
+/**
+ * qemu_plugin_request_tb_flush() - request a deferred translation cache flush
+ *
+ * Queues a flush for every vCPU on its safe work queue. This is safe to call
+ * from a plugin callback when translated instrumentation has become stale.
+ */
+QEMU_PLUGIN_API
+void qemu_plugin_request_tb_flush(void);
 
 /**
  * qemu_plugin_register_atexit_cb() - register exit callback

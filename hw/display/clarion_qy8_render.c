@@ -192,6 +192,15 @@ typedef struct {
 
 static GHashTable *processes;
 static GHashTable *dynamic_exports;
+static GPtrArray *dynamic_export_history;
+
+static void free_dynamic_export(gpointer data)
+{
+    Qy8RenderExport *entry = data;
+
+    g_free((char *)entry->name);
+    g_free(entry);
+}
 static GMutex process_lock;
 static _Thread_local ProcessState *current_proc;
 #define attrs (current_proc->p_attrs)
@@ -1978,12 +1987,6 @@ static const char *module_for_lr(uint64_t raw, char *unknown, size_t n)
     return unknown;
 }
 
-static gboolean export_is_egl(const Qy8RenderExport *entry)
-{
-    return entry &&
-           g_str_equal(qy8_render_export_module_name(entry->name), "libEGL.dll");
-}
-
 static gboolean module_catalog_ready(GHashTable *exports, const char *module)
 {
     gboolean found = FALSE;
@@ -2009,7 +2012,13 @@ static const Qy8RenderExport *find_export(uint32_t pc)
     const Qy8RenderExport *x = g_hash_table_lookup(export_map,
                                                    GUINT_TO_POINTER(pc));
 
-    if (x && !catalog_ready && !(egl_catalog_ready && export_is_egl(x))) {
+    /*
+     * EGL is hooked as soon as its partial catalog is ready. GLES waits for
+     * the complete catalog, and the partial transition flushes old TBs.
+     */
+    if (x && !catalog_ready &&
+        !(egl_catalog_ready &&
+          g_str_equal(qy8_render_export_module_name(x->name), "libEGL.dll"))) {
         x = NULL;
     }
     if (x && x->generation != catalog_generation) {
@@ -3016,6 +3025,7 @@ static void handle_return_eglgetprocaddress(GString *event,
         x->index = G_MAXSIZE;
         x->dispatch = dispatch;
         x->generation = catalog_generation;
+        g_ptr_array_add(dynamic_export_history, x);
         g_hash_table_replace(dynamic_exports, GUINT_TO_POINTER(va), x);
     }
     g_free(name);
@@ -3975,11 +3985,9 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
     gboolean in_ce_range = tb_pc >= 0x80000000u && tb_pc < 0x90000000u;
     gboolean scheduled_retry = tb_index % 256 == 0;
     gboolean should_check;
-    Qy8RenderModule *pc_module;
-    gboolean process_retry;
-
-    pc_module = qy8_render_module_for_pc(export_modules, tb_pc);
-    process_retry = pc_module != NULL;
+    Qy8RenderModule *pc_module =
+        qy8_render_module_for_pc(export_modules, tb_pc);
+    gboolean process_retry = pc_module != NULL;
     if (!first_catalog_scan && !export_modules->len && in_ce_range) {
         first_catalog_scan = TRUE;
         should_check = TRUE;
@@ -3988,10 +3996,12 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
     }
     if (should_check) {
         uint64_t generation = catalog_generation;
+        uint64_t previous_generation = catalog_generation;
+        gboolean was_catalog_ready = catalog_ready;
+        gboolean was_egl_ready = egl_catalog_ready;
         gboolean complete = qy8_render_catalog_ensure(
             required_names, G_N_ELEMENTS(required_names), export_map,
-            export_modules, tb_pc, &generation);
-
+            export_modules, &generation);
         if (generation != catalog_generation) {
             catalog_generation = generation;
             export_words_checked = FALSE;
@@ -4000,32 +4010,34 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
         }
         catalog_ready = complete;
         egl_catalog_ready = module_catalog_ready(export_map, "libEGL.dll");
+        if (generation != previous_generation ||
+            (!was_catalog_ready && catalog_ready) ||
+            (!was_egl_ready && egl_catalog_ready)) {
+            qemu_plugin_request_tb_flush();
+        }
     }
-    pc_module = qy8_render_module_for_pc(export_modules, tb_pc);
-    if (egl_catalog_ready) {
+    if (egl_catalog_ready || catalog_ready) {
         for (size_t i = 0; i < G_N_ELEMENTS(required_names); i++) {
             Qy8RenderExport *entry;
 
-            if (!g_str_equal(qy8_render_export_module_name(required_names[i]),
+            if (!catalog_ready &&
+                !g_str_equal(qy8_render_export_module_name(required_names[i]),
                              "libEGL.dll")) {
                 continue;
             }
             entry = qy8_render_export_by_name(export_map, required_names[i]);
-            entry->dispatch = render_dispatch_lookup(entry->name);
+            if (entry) {
+                entry->dispatch = render_dispatch_lookup(entry->name);
+                if (catalog_ready) {
+                    entry->index = i;
+                }
+            }
         }
     }
-    if (catalog_ready && pc_module) {
-        for (size_t i = 0; i < G_N_ELEMENTS(required_names); i++) {
-            Qy8RenderExport *entry =
-                qy8_render_export_by_name(export_map, required_names[i]);
-
-            entry->index = i;
-            entry->dispatch = render_dispatch_lookup(entry->name);
-        }
-        if (catalog_logged_generation != catalog_generation) {
-            catalog_logged_generation = catalog_generation;
-            emit_export_catalog();
-        }
+    if (catalog_ready && pc_module &&
+        catalog_logged_generation != catalog_generation) {
+        catalog_logged_generation = catalog_generation;
+        emit_export_catalog();
     }
     size_t n = qemu_plugin_tb_n_insns(tb);
     for (size_t i = 0; i < n; i++) {
@@ -4102,7 +4114,6 @@ static void plugin_exit(void *userdata)
 {
     (void)userdata;
     gboolean missing[2] = { FALSE, FALSE };
-    gboolean reported[2] = { FALSE, FALSE };
 
     if (!catalog_ready) {
         for (size_t i = 0; i < G_N_ELEMENTS(required_names); i++) {
@@ -4115,14 +4126,8 @@ static void plugin_exit(void *userdata)
                 missing[module] = TRUE;
             }
         }
-        for (size_t i = 0; i < G_N_ELEMENTS(required_names); i++) {
-            guint module =
-                g_str_equal(qy8_render_export_module_name(required_names[i]),
-                            "libEGL.dll")
-                    ? 0
-                    : 1;
-            if (missing[module] && !reported[module]) {
-                reported[module] = TRUE;
+        for (guint module = 0; module < G_N_ELEMENTS(missing); module++) {
+            if (missing[module]) {
                 error_report("clarion-qy8-render: export catalog for %s is incomplete",
                              module ? "libGLESv2.dll" : "libEGL.dll");
             }
@@ -4185,6 +4190,10 @@ static void plugin_exit(void *userdata)
         out = NULL;
     }
     qy8_render_catalog_cleanup();
+    g_ptr_array_free(dynamic_export_history, TRUE);
+    dynamic_export_history = NULL;
+    g_hash_table_unref(dynamic_exports);
+    dynamic_exports = NULL;
 }
 
 int clarion_qy8_render_install(qemu_plugin_id_t id, const qemu_info_t *info,
@@ -4215,6 +4224,11 @@ int clarion_qy8_render_install(qemu_plugin_id_t id, const qemu_info_t *info,
     pending = g_ptr_array_new();
     processes = g_hash_table_new(g_direct_hash, g_direct_equal);
     dynamic_exports = g_hash_table_new(g_direct_hash, g_direct_equal);
+    /*
+     * Keep entries alive while translated callbacks can still reference them.
+     */
+    dynamic_export_history =
+        g_ptr_array_new_with_free_func(free_dynamic_export);
     qemu_plugin_register_vcpu_tb_trans_cb(id, tb_trans_cb, NULL);
     qemu_plugin_register_atexit_cb(id, plugin_exit, NULL);
     return 0;
