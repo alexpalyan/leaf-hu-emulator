@@ -2961,6 +2961,19 @@ static void entry_cb(unsigned int cpu, void *userdata)
     const Qy8RenderExport *function = userdata;
 
     if (function->generation == catalog_generation) {
+        Qy8RenderExport *entry = (Qy8RenderExport *)function;
+
+        if (!entry->word_valid) {
+            uint32_t word;
+
+            if (!read_u32(entry->base + entry->rva, &word)) {
+                mirror_fail("cannot read dynamic EGL/GLES entry word "
+                            "at execution");
+                return;
+            }
+            entry->word = word;
+            entry->word_valid = TRUE;
+        }
         process_entry(cpu, function);
     }
 }
@@ -2993,19 +3006,17 @@ static void handle_return_eglgetprocaddress(GString *event,
         name ? render_dispatch_lookup(name) : NULL;
     if (dispatch && dispatch->dynamic_entry && result) {
         uint32_t va = result & ~1u, word = 0;
-        if (!read_u32(va, &word)) {
-            mirror_fail("cannot read dynamically resolved EGL/GLES entry word");
-        } else {
-            Qy8RenderExport *x = g_new0(Qy8RenderExport, 1);
-            x->name = g_strdup(name);
-            x->base = va;
-            x->rva = 0;
-            x->word = word;
-            x->index = G_MAXSIZE;
-            x->dispatch = dispatch;
-            x->generation = catalog_generation;
-            g_hash_table_replace(dynamic_exports, GUINT_TO_POINTER(va), x);
-        }
+        Qy8RenderExport *x = g_new0(Qy8RenderExport, 1);
+
+        x->name = g_strdup(name);
+        x->base = va;
+        x->rva = 0;
+        x->word_valid = read_u32(va, &word);
+        x->word = word;
+        x->index = G_MAXSIZE;
+        x->dispatch = dispatch;
+        x->generation = catalog_generation;
+        g_hash_table_replace(dynamic_exports, GUINT_TO_POINTER(va), x);
     }
     g_free(name);
 }
@@ -4042,6 +4053,15 @@ static void tb_trans_cb(struct qemu_plugin_tb *tb, void *userdata)
             }
             if (!entry->word_valid) {
                 /* Wait for an execution context that can read this code page. */
+                if (g_hash_table_lookup(dynamic_exports,
+                                        GUINT_TO_POINTER(pc)) == fn) {
+                    enum qemu_plugin_cb_flags flags =
+                        (fn->dispatch && fn->dispatch->service_target)
+                            ? QEMU_PLUGIN_CB_RW_REGS_PC
+                            : QEMU_PLUGIN_CB_R_REGS;
+                    qemu_plugin_register_vcpu_insn_exec_cb(
+                        insn, entry_cb, flags, (void *)fn);
+                }
             } else if (z < 4 || word != entry->word) {
                 emit_invalid("translation_export_word", pc, fn->word, word);
             } else {
