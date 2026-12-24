@@ -51,6 +51,9 @@
  *                            EVERY READY TA command between TA-CCB ReadOffset
  *                            and WriteOffset. Does not alter offsets, render
  *                            details locks, or queues. Default behavior stays.
+ *   QY8_SGX_NULLRENDER=release ⚠ MIRROR-only: `all` plus zero
+ *                            each proven render-details lock word at
+ *                            access DVA + 8.
  *   QY8_SGX_PDS_RUN=VA[:rows[:ir0]]
  *                            ⚠ diagnostic direct PDS launch, not the normal
  *                            chain; needed until USE can let `emitpds` launch
@@ -144,7 +147,8 @@ struct ClarionSgxState {
     uint32_t kick_reports;      /* number to decode in detail */
     bool readback;              /* ⚠ return written values on reads */
     bool nullrender;            /* QY8_SGX_NULLRENDER: synthetic scene completion */
-    bool nullrender_all;        /* =all: dst-sync rule for every READY TA command */
+    bool nullrender_all;        /* =all/release: walk READY TA commands */
+    bool nullrender_release;    /* =release: clear the proven lock word */
     bool b2_disabled;           /* image guard failed; disabled for this run */
     QEMUTimer *heartbeat;       /* stands in for the microkernel's timer task */
     bool edm_task_register_model;
@@ -712,6 +716,110 @@ static bool sgx_b2_complete_cmd(ClarionSgxState *s, uint32_t pd,
     return true;
 }
 
+/*
+ * Clear only the driver-proven lock word inside a READY TA render record.
+ */
+static bool sgx_b2_release_render_lock(ClarionSgxState *s, uint32_t pd,
+                                       uint32_t kick, uint32_t ta_offset,
+                                       uint32_t cmdta, uint32_t size)
+{
+    uint32_t ready, ready_pa, render_dva, render_pa;
+    uint32_t access_field_dva, access_field_pa, access_dva;
+    uint32_t header_before, header_pa, lock_before, lock_pa;
+    uint32_t header_after, lock_after, field_dva;
+    ClarionSgxSyntheticWord *own = NULL;
+
+    if (size != SGX_B2_CMDTA_SIZE || cmdta > UINT32_MAX - 0x50) {
+        sgx_b2_skip(kick, "release_invalid_cmdta_size", cmdta);
+        return false;
+    }
+    if (!sgx_b2_read32(pd, cmdta + 0x50, &ready, &ready_pa)) {
+        sgx_b2_skip(kick, "release_ready_unmapped", cmdta + 0x50);
+        return false;
+    }
+    if (!(ready & 1)) {
+        sgx_b2_skip(kick, "release_not_ready", cmdta + 0x50);
+        return false;
+    }
+    if (cmdta > UINT32_MAX - 0x38 ||
+        !sgx_b2_read32(pd, cmdta + 0x38, &render_dva, &render_pa) ||
+        !render_dva || render_dva > UINT32_MAX - 0x9c) {
+        sgx_b2_skip(kick, "release_render_details_unmapped", cmdta + 0x38);
+        return false;
+    }
+    access_field_dva = render_dva + 0x98;
+    if (!sgx_b2_read32(pd, access_field_dva, &access_dva,
+                       &access_field_pa) || !access_dva ||
+        access_dva > UINT32_MAX - 8) {
+        sgx_b2_skip(kick, "release_access_lock_unmapped", access_field_dva);
+        return false;
+    }
+    field_dva = access_dva + 8;
+    if (!sgx_b2_read32(pd, access_dva, &header_before, &header_pa) ||
+        !sgx_b2_read32(pd, field_dva, &lock_before, &lock_pa)) {
+        sgx_b2_skip(kick, "release_lock_word_unmapped", field_dva);
+        return false;
+    }
+    if (lock_before > 1) {
+        sgx_b2_skip(kick, "release_unexpected_lock_value", field_dva);
+        return false;
+    }
+    if (s->b2_store_overflow) {
+        sgx_b2_skip(kick, "release_store_history_overflow", field_dva);
+        return false;
+    }
+    for (unsigned i = 0; i < s->nb2_synthetic; i++) {
+        if (s->b2_synthetic[i].valid && s->b2_synthetic[i].pa == lock_pa) {
+            own = &s->b2_synthetic[i];
+        }
+    }
+    if (!own && sgx_b2_prior_writer(s, lock_pa, 4)) {
+        sgx_b2_skip(kick, "release_prior_model_writer", field_dva);
+        return false;
+    }
+    if (!own && s->nb2_synthetic >= SGX_B2_SYNTH_MAX) {
+        sgx_b2_skip(kick, "release_synthetic_provenance_full", field_dva);
+        return false;
+    }
+
+    sgx_phys_st32(lock_pa, 0);
+    if (own) {
+        own->value = 0;
+    } else {
+        sgx_b2_record_store(s, field_dva, lock_pa, 0, 4, true);
+        s->b2_synthetic[s->nb2_synthetic++] =
+            (ClarionSgxSyntheticWord) { field_dva, lock_pa, 0, true };
+    }
+    s->nstores++;
+    header_after = sgx_phys_ld32(header_pa);
+    lock_after = sgx_phys_ld32(lock_pa);
+    sgx_fprintf("{\"kind\":\"b2_lock_write\",\"kick\":%u,"
+                "\"class\":\"TA\",\"ta_ccb_offset\":\"0x%08x\","
+                "\"cmdta_dva\":\"0x%08x\",\"cmdta_size\":\"0x%08x\","
+                "\"ready_dva\":\"0x%08x\",\"ready_pa\":\"0x%08x\","
+                "\"ready\":\"0x%08x\","
+                "\"render_details_dva\":\"0x%08x\","
+                "\"render_details_pa\":\"0x%08x\","
+                "\"access_lock_field_dva\":\"0x%08x\","
+                "\"access_lock_field_pa\":\"0x%08x\","
+                "\"access_lock_dva\":\"0x%08x\","
+                "\"access_lock_base_pa\":\"0x%08x\","
+                "\"lock_word_dva\":\"0x%08x\","
+                "\"lock_word_pa\":\"0x%08x\","
+                "\"base_before\":\"0x%08x\",\"base_after\":\"0x%08x\","
+                "\"lock_before\":\"0x%08x\",\"lock_after\":\"0x%08x\","
+                "\"synthetic\":true}\n",
+                kick, ta_offset, cmdta, size, cmdta + 0x50, ready_pa, ready,
+                render_dva, render_pa, access_field_dva, access_field_pa,
+                access_dva, header_pa, field_dva, lock_pa, header_before,
+                header_after, lock_before, lock_after);
+    if (header_before != header_after || lock_after != 0) {
+        sgx_b2_skip(kick, "release_verify_failed", field_dva);
+        return false;
+    }
+    return true;
+}
+
 
 /*
  * Minimal B2 at the target dispatcher. This consumes only live USE attributes
@@ -875,10 +983,17 @@ static void sgx_b2_dispatch(ClarionSgxState *s, uint32_t pd,
             return;
         }
         snprintf(extra, sizeof(extra),
-                 "\"mode\":\"all\",\"ta_ccb_offset\":\"0x%08x\","
-                 "\"ta_ccb_write_offset\":\"0x%08x\",", off, write_offset);
+                 "\"mode\":\"%s\",\"ta_ccb_offset\":\"0x%08x\","
+                 "\"ta_ccb_write_offset\":\"0x%08x\",",
+                 s->nullrender_release ? "release" : "all", off,
+                 write_offset);
         if (!sgx_b2_complete_cmd(s, pd, code_base, kick, base_dva + off,
                                  chain, extra)) {
+            return;
+        }
+        if (s->nullrender_release &&
+            !sgx_b2_release_render_lock(s, pd, kick, off,
+                                        base_dva + off, size)) {
             return;
         }
     }
@@ -4126,7 +4241,9 @@ static void clarion_sgx_realize(DeviceState *dev, Error **errp)
     s->readback = getenv("QY8_SGX_READBACK") != NULL;
     e = getenv("QY8_SGX_NULLRENDER");
     s->nullrender = !e || (strcmp(e, "off") && strcmp(e, "0"));
-    s->nullrender_all = e && !strcmp(e, "all");
+    s->nullrender_release = e && !strcmp(e, "release");
+    s->nullrender_all = e &&
+                        (!strcmp(e, "all") || s->nullrender_release);
     s->show_writes = getenv("QY8_SGX_WRITES") != NULL;
     s->graph = getenv("QY8_SGX_GRAPH") != NULL;
     e = getenv("QY8_SGX_EXEC");
@@ -4149,9 +4266,14 @@ static void clarion_sgx_realize(DeviceState *dev, Error **errp)
                 " SYNTHETIC; no rasterization occurred; pixel contents are"
                 " undefined\n");
     }
-    if (s->nullrender_all) {
+    if (s->nullrender_all && !s->nullrender_release) {
         warn_report("clarion-sgx: QY8_SGX_NULLRENDER=all: MIRROR-only;"
                     " dst-sync completion for every READY TA command;"
+                    " no queue offset is advanced");
+    }
+    if (s->nullrender_release) {
+        warn_report("clarion-sgx: QY8_SGX_NULLRENDER=release: MIRROR-only;"
+                    " dst-sync plus proven render lock release;"
                     " no queue offset is advanced");
     }
 
