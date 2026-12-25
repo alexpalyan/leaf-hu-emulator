@@ -890,13 +890,37 @@ static bool sgx_b2_complete_start_word(ClarionSgxState *s, uint32_t pd,
                                        uint32_t dva, uint32_t value,
                                        const char *tag, const char *source)
 {
-    uint32_t before;
+    uint32_t before, pa;
+    uint32_t own_value = 0;
+    bool own_present = false;
+    bool allowed;
+    ClarionSgxSyntheticWord *own = NULL;
 
-    if (!dva || !sgx_b2_read32(pd, dva, &before, NULL)) {
+    if (!dva || !sgx_b2_read32(pd, dva, &before, &pa)) {
         sgx_b2_skip(kick, "complete_start_field_unmapped", dva);
         return false;
     }
-    if (before != 0 && before != value) {
+    for (unsigned i = 0; i < s->nb2_synthetic; i++) {
+        if (s->b2_synthetic[i].valid && s->b2_synthetic[i].pa == pa) {
+            own = &s->b2_synthetic[i];
+        }
+    }
+    if (own) {
+        own_present = true;
+        own_value = own->value;
+    }
+    allowed = before == 0 || before == value ||
+              (own && own->value == before);
+    sgx_fprintf("{\"kind\":\"complete_start_check\",\"kick\":%u,"
+                "\"field\":\"%s\",\"dva\":\"0x%08x\","
+                "\"pa\":\"0x%08x\",\"before\":\"0x%08x\","
+                "\"own_present\":%s,\"own\":\"0x%08x\","
+                "\"new\":\"0x%08x\",\"allowed\":%s,"
+                "\"source\":\"%s\"}\n",
+                kick, tag, dva, pa, before,
+                own_present ? "true" : "false", own_value, value,
+                allowed ? "true" : "false", source);
+    if (!allowed) {
         sgx_b2_skip(kick, "complete_start_live_mismatch", dva);
         return false;
     }
@@ -909,6 +933,42 @@ static bool sgx_b2_complete_start_word(ClarionSgxState *s, uint32_t pd,
     }
     return sgx_b2_complete_store(s, pd, kick, ta_offset, dva, value,
                                  tag, source);
+}
+
+static bool sgx_b2_start_word_compatible(ClarionSgxState *s, uint32_t pd,
+                                         uint32_t kick, uint32_t dva,
+                                         uint32_t value, const char *tag,
+                                         const char *source)
+{
+    uint32_t before = 0, pa = 0, own_value = 0;
+    bool own_present = false;
+    bool read_ok = dva && sgx_b2_read32(pd, dva, &before, &pa);
+    bool allowed = false;
+
+    if (read_ok) {
+        for (unsigned i = 0; i < s->nb2_synthetic; i++) {
+            ClarionSgxSyntheticWord *own = &s->b2_synthetic[i];
+
+            if (own->valid && own->pa == pa) {
+                own_present = true;
+                own_value = own->value;
+                break;
+            }
+        }
+        allowed = before == 0 || before == value ||
+                  (own_present && own_value == before);
+    }
+    sgx_fprintf("{\"kind\":\"complete_start_guard_field\","
+                "\"kick\":%u,\"field\":\"%s\","
+                "\"dva\":\"0x%08x\",\"read_ok\":%s,"
+                "\"pa\":\"0x%08x\",\"before\":\"0x%08x\","
+                "\"own_present\":%s,\"own\":\"0x%08x\","
+                "\"new\":\"0x%08x\",\"allowed\":%s,"
+                "\"source\":\"%s\"}\n",
+                kick, tag, dva, read_ok ? "true" : "false", pa, before,
+                own_present ? "true" : "false", own_value, value,
+                allowed ? "true" : "false", source);
+    return allowed;
 }
 
 /*
@@ -964,6 +1024,8 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
     uint32_t list_access, list_count, src_count = 0;
     bool have_render_dataset, have_render_rtdata, have_render_list;
     bool have_flags, have_rtdata_render;
+    bool flags_compatible, list_compatible, src_count_compatible;
+    bool src_syncs_compatible = true;
 
     if (size != SGX_B2_CMDTA_SIZE ||
         cmdta > UINT32_MAX - (CMDTA_SRC_DATA + 8 * SYNC_SIZE)) {
@@ -999,13 +1061,40 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
     if (!sgx_b2_read32(pd, render_dva + HRD_SRC_COUNT, &src_count, NULL)) {
         src_count = UINT32_MAX;
     }
+    flags_compatible = have_flags && sgx_b2_start_word_compatible(
+        s, pd, kick, render_dva + HRD_FLAGS, cmd_flags,
+        "HWRENDERDETAILS.ui32RenderFlags", "DDK ta.asm:2376-2385");
+    list_compatible = have_render_list && sgx_b2_start_word_compatible(
+        s, pd, kick, render_dva + HRD_DST_LIST, list_dva,
+        "HWRENDERDETAILS.sHWDstSyncListDevAddr",
+        "DDK ta.asm:2414-2416");
+    src_count_compatible = src_count != UINT32_MAX &&
+        sgx_b2_start_word_compatible(
+            s, pd, kick, render_dva + HRD_SRC_COUNT, cmd_src_count,
+            "HWRENDERDETAILS.ui32NumSrcSyncs", "DDK ta.asm:2532-2536");
+    for (uint32_t i = 0; i < cmd_src_count; i++) {
+        for (uint32_t j = 0; j < 6; j++) {
+            uint32_t source_dva = cmdta + CMDTA_SRC_DATA +
+                                  i * SYNC_SIZE + j * sizeof(uint32_t);
+            uint32_t target_dva = render_dva + HRD_SRC_DATA +
+                                  i * SYNC_SIZE + j * sizeof(uint32_t);
+            uint32_t source_value;
+
+            if (!sgx_b2_read32(pd, source_dva, &source_value, NULL) ||
+                !sgx_b2_start_word_compatible(
+                    s, pd, kick, target_dva, source_value,
+                    "HWRENDERDETAILS.asSrcSyncs[]",
+                    "DDK ta.asm:2543-2560")) {
+                src_syncs_compatible = false;
+            }
+        }
+    }
     if (!have_render_dataset || !have_render_rtdata || !have_render_list ||
         !have_flags || !have_rtdata_render ||
         render_dataset != dataset_dva || render_rtdata != rtdata_dva ||
-        (render_list != 0 && render_list != list_dva) ||
-        (flags != 0 && flags != cmd_flags) ||
+        !list_compatible || !flags_compatible ||
         (rtdata_render != 0 && rtdata_render != render_dva) ||
-        (src_count != 0 && src_count != cmd_src_count)) {
+        !src_count_compatible || !src_syncs_compatible) {
         sgx_fprintf("{\"kind\":\"complete_layout_guard\",\"kick\":%u,"
                     "\"cmdta\":\"0x%08x\","
                     "\"cmdta_render\":\"0x%08x\","
@@ -1022,7 +1111,10 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
                     "\"render_list\":\"0x%08x\","
                     "\"render_flags_ok\":%s,"
                     "\"render_flags\":\"0x%08x\","
+                    "\"flags_compatible\":%s,"
                     "\"render_src_count\":%u,"
+                    "\"src_count_compatible\":%s,"
+                    "\"src_syncs_compatible\":%s,"
                     "\"rtdata_render_ok\":%s,"
                     "\"rtdata_render\":\"0x%08x\"}\n",
                     kick, cmdta, render_dva, dataset_dva, rtdata_dva, list_dva,
@@ -1031,7 +1123,9 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
                     have_render_rtdata ? "true" : "false", render_rtdata,
                     have_render_list ? "true" : "false", render_list,
                     have_flags ? "true" : "false", flags,
-                    src_count,
+                    flags_compatible ? "true" : "false", src_count,
+                    src_count_compatible ? "true" : "false",
+                    src_syncs_compatible ? "true" : "false",
                     have_rtdata_render ? "true" : "false", rtdata_render);
         sgx_b2_skip(kick, "complete_live_layout_mismatch", render_dva);
         return false;
