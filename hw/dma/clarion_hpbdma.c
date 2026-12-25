@@ -148,6 +148,8 @@ struct ClarionHpbDmaState {
 
     MemoryRegion chan_mr;
     MemoryRegion comm_mr;
+    MemoryRegion async_reset_mr;
+    MemoryRegion async_mode_mr;
     qemu_irq irq[CLARION_HPBDMA_NUM_IRQ];
 
     ClarionHpbChan ch[CLARION_HPBDMA_NUM_CHAN];
@@ -155,6 +157,8 @@ struct ClarionHpbDmaState {
     uint32_t dintmr[2];                 /* masks */
     uint32_t dtimr;
     uint32_t qy7_dte[2];
+    uint32_t async_reset;
+    uint32_t async_mode;
 
     ClarionHpbModule module[HPB_MAX_MODULE];
     unsigned n_module;
@@ -1091,6 +1095,77 @@ static const MemoryRegionOps hpb_comm_ops = {
     .valid.max_access_size = 4,
 };
 
+/*
+ * WinCE accesses ASYNCRSTR and ASYNCMDR. The available trace establishes
+ * writes and reads but not hardware self-clear or mode semantics. Preserve
+ * the last written value so software polling observes its own register state.
+ */
+static uint64_t hpb_async_reset_read(void *opaque, hwaddr addr,
+                                     unsigned size)
+{
+    ClarionHpbDmaState *s = opaque;
+
+    (void)addr;
+    (void)size;
+    trace_clarion_hpbdma_async_read(CLARION_HPBDMA_ASYNC_RESET_BASE,
+                                    s->async_reset);
+    return s->async_reset;
+}
+
+static void hpb_async_reset_write(void *opaque, hwaddr addr, uint64_t val,
+                                  unsigned size)
+{
+    ClarionHpbDmaState *s = opaque;
+
+    (void)addr;
+    (void)size;
+    s->async_reset = val;
+    trace_clarion_hpbdma_async_write(CLARION_HPBDMA_ASYNC_RESET_BASE, val);
+}
+
+static uint64_t hpb_async_mode_read(void *opaque, hwaddr addr,
+                                    unsigned size)
+{
+    ClarionHpbDmaState *s = opaque;
+
+    (void)addr;
+    (void)size;
+    trace_clarion_hpbdma_async_read(CLARION_HPBDMA_ASYNC_MODE_BASE,
+                                    s->async_mode);
+    return s->async_mode;
+}
+
+static void hpb_async_mode_write(void *opaque, hwaddr addr, uint64_t val,
+                                 unsigned size)
+{
+    ClarionHpbDmaState *s = opaque;
+
+    (void)addr;
+    (void)size;
+    s->async_mode = val;
+    trace_clarion_hpbdma_async_write(CLARION_HPBDMA_ASYNC_MODE_BASE, val);
+}
+
+static const MemoryRegionOps hpb_async_reset_ops = {
+    .read = hpb_async_reset_read,
+    .write = hpb_async_reset_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static const MemoryRegionOps hpb_async_mode_ops = {
+    .read = hpb_async_mode_read,
+    .write = hpb_async_mode_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 /* --- device ------------------------------------------------------------ */
 
 static void clarion_hpbdma_reset_hold(Object *obj, ResetType type)
@@ -1102,6 +1177,8 @@ static void clarion_hpbdma_reset_hold(Object *obj, ResetType type)
     s->dintmr[0] = s->dintmr[1] = 0;
     s->dtimr = 0;
     s->qy7_dte[0] = s->qy7_dte[1] = 0;
+    s->async_reset = 0;
+    s->async_mode = 0;
     hpb_update_irq(s);
 }
 
@@ -1115,8 +1192,18 @@ static void clarion_hpbdma_realize(DeviceState *dev, Error **errp)
                           "clarion-hpbdma.chan", CLARION_HPBDMA_CHAN_SIZE);
     memory_region_init_io(&s->comm_mr, OBJECT(dev), &hpb_comm_ops, s,
                           "clarion-hpbdma.comm", CLARION_HPBDMA_COMM_SIZE);
+    memory_region_init_io(&s->async_reset_mr, OBJECT(dev),
+                          &hpb_async_reset_ops, s,
+                          "clarion-hpbdma.async-reset",
+                          CLARION_HPBDMA_ASYNC_REG_SIZE);
+    memory_region_init_io(&s->async_mode_mr, OBJECT(dev),
+                          &hpb_async_mode_ops, s,
+                          "clarion-hpbdma.async-mode",
+                          CLARION_HPBDMA_ASYNC_REG_SIZE);
     sysbus_init_mmio(sbd, &s->chan_mr);
     sysbus_init_mmio(sbd, &s->comm_mr);
+    sysbus_init_mmio(sbd, &s->async_reset_mr);
+    sysbus_init_mmio(sbd, &s->async_mode_mr);
 
     for (i = 0; i < CLARION_HPBDMA_NUM_IRQ; i++) {
         sysbus_init_irq(sbd, &s->irq[i]);

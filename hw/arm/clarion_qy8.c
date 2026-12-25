@@ -2685,6 +2685,7 @@ static void qy8_init(MachineState *machine)
      *
      * Bases and interrupts from hpb_dmae_resources[] in setup-r8a7778.c:
      * channel registers 0xffc08000/0x1000, shared registers 0xffc09000/0x170,
+     * async reset 0xffc00300/4, async mode 0xffc00400/4,
      * gic_iid(0x7b), and 5 consecutive lines (IRQ 123..127 = SPI 91..95).
      * Place before SCIF because SCIF receivers deliver bytes here.
      */
@@ -2692,6 +2693,10 @@ static void qy8_init(MachineState *machine)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(s->dmac), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(s->dmac), 0, CLARION_HPBDMA_CHAN_BASE);
     sysbus_mmio_map(SYS_BUS_DEVICE(s->dmac), 1, CLARION_HPBDMA_COMM_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(s->dmac), 2,
+                    CLARION_HPBDMA_ASYNC_RESET_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(s->dmac), 3,
+                    CLARION_HPBDMA_ASYNC_MODE_BASE);
     for (i = 0; i < CLARION_HPBDMA_QY8_NUM_IRQ; i++) {
         sysbus_connect_irq(SYS_BUS_DEVICE(s->dmac), i,
                            qdev_get_gpio_in(s->gic,
