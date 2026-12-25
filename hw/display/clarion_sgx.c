@@ -1124,13 +1124,15 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
     }
     if (!(flags & (RENDERFLAGS_MIDSCENE | RENDERFLAGS_NODEALLOC)) &&
         !sgx_b2_complete_store(s, pd, kick, ta_offset, access_dva + 8, 0,
-                               "HWRENDERDETAILS.sAccessDevAddr.lock",
-                               "DDK 3d.asm:1067-1073 ReleaseRenderResources")) {
+                               "HWDEVICE_SYNC_LIST.sAccessDevAddr.lock",
+                               "DDK 3d.asm:1093-1096 ReleaseRenderResources; "
+                               "services_um+0xfd98 sets it, +0xfd58-0xfd60 reads it")) {
         return false;
     }
     if (!sgx_b2_complete_store(s, pd, kick, ta_offset, list_access, 0,
-                               "HWDEVICE_SYNC_LIST.sAccessDevAddr",
-                               "DDK 3d.asm:1087-1103 ReleaseRenderResources")) {
+                               "HWRENDERDETAILS.sAccessDevAddr.lock",
+                               "DDK 3d.asm:1067-1073 ReleaseRenderResources; "
+                               "services_um+0xfd1c sets it after +0xfcdc-0xfcf4 finds a free node")) {
         return false;
     }
     for (uint32_t i = 0; i < list_count; i++) {
