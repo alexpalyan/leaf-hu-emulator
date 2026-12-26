@@ -50,6 +50,10 @@ static void usage(const char *program)
             "[--dbgprint FILE] NOR [SD] "
             "[QEMU arguments...]\n"
             "       %s --identify NOR\n"
+            "Override the display and serial defaults independently with "
+            "-display and -serial.\n"
+            "Use -nographic or --headless to suppress the window and "
+            "terminal console.\n"
             "QY7 and QY8 TCU modem and user networking are enabled by default; "
             "disable networking with --no-network.\n"
             "An explicit -netdev suppresses the default user network; "
@@ -337,17 +341,6 @@ static void remove_temp_overlays(const char *temp_dir, const char *nor,
     }
 }
 
-static gboolean has_console_argument(int argc, char **argv)
-{
-    for (int i = 0; i < argc; i++) {
-        if (!strcmp(argv[i], "-serial") || !strcmp(argv[i], "-display") ||
-            !strcmp(argv[i], "-nographic")) {
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
-
 static gboolean has_argument(int argc, char **argv, const char *name)
 {
     for (int i = 0; i < argc; i++) {
@@ -395,7 +388,9 @@ int main(int argc, char **argv)
     g_autofree char *sd_drive_arg = NULL;
     g_autofree char **args = NULL;
     int arg_count = 0;
-    gboolean user_console;
+    gboolean user_display;
+    gboolean user_serial;
+    gboolean user_nographic;
 
     if (argc == 3 && !strcmp(argv[1], "--identify")) {
         return identify(argv[2]);
@@ -526,16 +521,25 @@ int main(int argc, char **argv)
         sd_drive_arg = drive_argument(sd_drive, "sd", read_only);
         args[arg_count++] = sd_drive_arg;
     }
-    user_console = has_console_argument(argc - first_arg, argv + first_arg);
-    if (!user_console) {
-        if (headless) {
+    user_display = has_argument(argc - first_arg, argv + first_arg, "-display");
+    user_serial = has_argument(argc - first_arg, argv + first_arg, "-serial");
+    user_nographic = has_argument(argc - first_arg, argv + first_arg,
+                                  "-nographic");
+    if (headless) {
+        if (!user_nographic) {
             args[arg_count++] = (char *)"-nographic";
-        } else {
+        }
+    } else if (!user_nographic) {
+        if (!user_display) {
 #ifdef CONFIG_DARWIN
-            /* The Cocoa window hides the pointer over the guest by default. */
             args[arg_count++] = (char *)"-display";
             args[arg_count++] = (char *)"cocoa,show-cursor=on";
+#elif defined(CONFIG_SDL)
+            args[arg_count++] = (char *)"-display";
+            args[arg_count++] = (char *)"sdl,show-cursor=on";
 #endif
+        }
+        if (!user_serial) {
             args[arg_count++] = (char *)"-serial";
             args[arg_count++] = (char *)"mon:stdio";
         }
