@@ -971,6 +971,81 @@ static bool sgx_b2_start_word_compatible(ClarionSgxState *s, uint32_t pd,
     return allowed;
 }
 
+enum {
+    SGX_B2_STATUS_MAX = 8,
+};
+
+typedef struct SGX_B2StatusList {
+    uint32_t count;
+    uint32_t dva[SGX_B2_STATUS_MAX];
+    uint32_t value[SGX_B2_STATUS_MAX];
+} SGX_B2StatusList;
+
+static bool sgx_b2_prepare_status_list(uint32_t pd, uint32_t kick,
+                                       uint32_t cmdta, uint32_t size,
+                                       uint32_t count_offset,
+                                       uint32_t data_offset,
+                                       const char *field,
+                                       const char *source,
+                                       SGX_B2StatusList *list)
+{
+    uint32_t count;
+
+    if (count_offset > size - sizeof(uint32_t) ||
+        data_offset > size ||
+        SGX_B2_STATUS_MAX > (size - data_offset) / (2 * sizeof(uint32_t)) ||
+        !sgx_b2_read32(pd, cmdta + count_offset, &count, NULL) ||
+        count > SGX_B2_STATUS_MAX) {
+        sgx_b2_skip(kick, "complete_status_count_invalid",
+                    cmdta + count_offset);
+        return false;
+    }
+    list->count = count;
+    sgx_fprintf("{\"kind\":\"complete_status_list\",\"kick\":%u,"
+                "\"field\":\"%s\",\"count\":%u,"
+                "\"count_dva\":\"0x%08x\","
+                "\"entries_dva\":\"0x%08x\",\"source\":\"%s\"}\n",
+                kick, field, count, cmdta + count_offset,
+                cmdta + data_offset, source);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t entry = cmdta + data_offset + i * 2 * sizeof(uint32_t);
+        uint32_t before, pa;
+
+        if (!sgx_b2_read32(pd, entry, &list->dva[i], NULL) ||
+            !list->dva[i] ||
+            !sgx_b2_read32(pd, entry + sizeof(uint32_t), &list->value[i],
+                           NULL) ||
+            !sgx_b2_read32(pd, list->dva[i], &before, &pa)) {
+            sgx_b2_skip(kick, "complete_status_record_unmapped", entry);
+            return false;
+        }
+        sgx_fprintf("{\"kind\":\"complete_status_record\","
+                    "\"kick\":%u,\"field\":\"%s\",\"index\":%u,"
+                    "\"entry_dva\":\"0x%08x\","
+                    "\"dva\":\"0x%08x\",\"value\":\"0x%08x\","
+                    "\"target_pa\":\"0x%08x\","
+                    "\"target_before\":\"0x%08x\",\"source\":\"%s\"}\n",
+                    kick, field, i, entry, list->dva[i], list->value[i],
+                    pa, before, source);
+    }
+    return true;
+}
+
+static bool sgx_b2_store_status_list(ClarionSgxState *s, uint32_t pd,
+                                     uint32_t kick, uint32_t ta_offset,
+                                     const SGX_B2StatusList *list,
+                                     const char *field,
+                                     const char *source)
+{
+    for (uint32_t i = 0; i < list->count; i++) {
+        if (!sgx_b2_complete_store(s, pd, kick, ta_offset, list->dva[i],
+                                   list->value[i], field, source)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /*
  * Apply the DDK 1.7 SGX540 completion fields for one READY TA command.
  * DDK layout offsets are checked against the live CMDTA/render-details chain
@@ -986,6 +1061,10 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
         CMDTA_DATASET = 0x40,
         CMDTA_RTDATA = 0x44,
         CMDTA_READY = 0x50,
+        CMDTA_TA_STATUS_COUNT = 0x54,
+        CMDTA_RENDER_STATUS_COUNT = 0x58,
+        CMDTA_TA_STATUS_DATA = 0x110,
+        CMDTA_RENDER_STATUS_DATA = 0x210,
         CMDTA_SRC_COUNT = 0x7c,
         CMDTA_SRC_DATA = 0x80,
         HRD_ACCESS = 0x98,
@@ -1022,13 +1101,15 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
     uint32_t access_lock_pa = 0, list_access_pa = 0;
     uint32_t list_lock_before;
     uint32_t list_access, list_count, src_count = 0;
+    SGX_B2StatusList ta_status, render_status;
     bool have_render_dataset, have_render_rtdata, have_render_list;
     bool have_flags, have_rtdata_render;
     bool flags_compatible, list_compatible, src_count_compatible;
     bool src_syncs_compatible = true;
 
     if (size != SGX_B2_CMDTA_SIZE ||
-        cmdta > UINT32_MAX - (CMDTA_SRC_DATA + 8 * SYNC_SIZE)) {
+        cmdta > UINT32_MAX - (CMDTA_RENDER_STATUS_DATA +
+                              SGX_B2_STATUS_MAX * 2 * sizeof(uint32_t))) {
         sgx_b2_skip(kick, "complete_invalid_cmdta_size", cmdta);
         return false;
     }
@@ -1130,6 +1211,20 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
         sgx_b2_skip(kick, "complete_live_layout_mismatch", render_dva);
         return false;
     }
+    if (!sgx_b2_prepare_status_list(
+            pd, kick, cmdta, size, CMDTA_TA_STATUS_COUNT,
+            CMDTA_TA_STATUS_DATA, "CMDTA.TAStatus[]",
+            "T21 0x0e408550-0x0e4085a8; DDK ta.asm:1016-1047 TAFinished",
+            &ta_status) ||
+        !sgx_b2_prepare_status_list(
+            pd, kick, cmdta, size, CMDTA_RENDER_STATUS_COUNT,
+            CMDTA_RENDER_STATUS_DATA, "CMDTA.RenderStatus[]",
+            "T21 0x0e409518-0x0e409580 -> HWRENDERDETAILS+0xf0/+0xf4; "
+            "0x0e4207f8-0x0e420858; DDK 3d.asm:824-856 "
+            "UpdateRenderStatusValues",
+            &render_status)) {
+        return false;
+    }
     if (!sgx_b2_read32(pd, rtdata_dva + RTDATA_COMMON_STATUS, &status,
                        NULL) ||
         !sgx_b2_read32(pd, dataset_dva + DATASET_COMPLETE_COUNT, &count,
@@ -1180,6 +1275,16 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
             s, pd, kick, ta_offset, render_dva + HRD_SRC_COUNT,
             cmd_src_count, "HWRENDERDETAILS.ui32NumSrcSyncs",
             "DDK ta.asm:2532-2536 RenderDetailsUpdate")) {
+        return false;
+    }
+    if (!sgx_b2_store_status_list(
+            s, pd, kick, ta_offset, &ta_status, "CMDTA.TAStatus[]",
+            "T21 0x0e408550-0x0e4085a8; DDK ta.asm:1016-1047 TAFinished") ||
+        !sgx_b2_store_status_list(
+            s, pd, kick, ta_offset, &render_status,
+            "CMDTA.RenderStatus[]",
+            "T21 0x0e4207f8-0x0e420858 via HWRENDERDETAILS+0xf0/+0xf4; "
+            "DDK 3d.asm:824-856 UpdateRenderStatusValues")) {
         return false;
     }
     for (uint32_t i = 0; i < cmd_src_count; i++) {
