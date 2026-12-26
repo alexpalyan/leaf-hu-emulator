@@ -252,6 +252,10 @@ static void sdl_grab_start(struct sdl2_console *scon)
     if (!con || !qemu_console_is_graphic(con)) {
         return;
     }
+    /* Absolute input is a touch surface; leave the host pointer ungrabbed. */
+    if (qemu_input_is_absolute(con)) {
+        return;
+    }
     /*
      * If the application is not active, do not try to enter grab state. This
      * prevents 'SDL_WM_GrabInput(SDL_GRAB_ON)' from blocking all the
