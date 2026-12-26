@@ -293,6 +293,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void) selectConsoleLocked:(unsigned int)index
 {
+    if (!kbd) {
+        return;
+    }
+
     QemuConsole *con = qemu_console_lookup_by_index(index);
     if (!con) {
         return;
@@ -641,6 +645,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 }
 
 - (void) toggleKey: (unsigned int)keycode {
+    if (!kbd) {
+        return;
+    }
+
     qkbd_state_key_event(kbd, keycode, !qkbd_state_key_get(kbd, keycode));
 }
 
@@ -719,6 +727,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (bool) handleEventLocked:(NSEvent *)event
 {
     /* Return true if we handled the event, false if it should be given to OSX */
+    if (!kbd) {
+        return false;
+    }
+
     COCOA_DEBUG("QemuCocoaView: handleEvent\n");
     InputButton button;
     unsigned int keycode;
@@ -1106,7 +1118,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (void) raiseAllKeys
 {
     with_bql(^{
-        qkbd_state_lift_all_keys(kbd);
+        if (kbd) {
+            qkbd_state_lift_all_keys(kbd);
+        }
     });
 }
 
