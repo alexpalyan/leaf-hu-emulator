@@ -489,7 +489,10 @@ int clarion_qy8_render_configure(const char *render, const char *render_lib,
     angle_backend = !strcmp(render, "angle");
     g_free(qy8r_path);
     qy8r_path = render_lib && *render_lib ? g_strdup(render_lib) : NULL;
-    service_draws = TRUE;
+    /* QY8_SERVICE=off|none disables interception; unset/empty keeps default. */
+    const char *service = getenv("QY8_SERVICE");
+    service_draws = !service ||
+                    (strcmp(service, "off") && strcmp(service, "none"));
     present_enabled = TRUE;
     g_free(out_path);
     out_path = render_log && *render_log ? g_strdup(render_log) : NULL;
