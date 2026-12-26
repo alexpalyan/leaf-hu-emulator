@@ -92,7 +92,9 @@
 #define SGX_B2_SYNTH_MAX    256
 #define SGX_B2_WALK_MAX     8       /* TA-CCB commands per kick in all mode */
 #define SGX_B2_CMDTA_SIZE   0x280   /* live-measured TA command size */
-#define SGX_B2_STORE_HISTORY 512
+#define SGX_B2_TA_CCB_SIZE  (64U * 1024U) /* DDK SGX_CCB_SIZE */
+#define SGX_B2_TA_CCB_MASK  (SGX_B2_TA_CCB_SIZE - 1)
+#define SGX_B2_STORE_HISTORY 4096 /* bounded distinct guest-store intervals */
 #define SGX_CR_EVENT_TIMER 0x0ACC
 #define SGX_CR_EVENT_TIMER_ENABLE (1U << 24)
 #define SGX_CR_EVENT_TIMER_VALUE_MASK 0x00FFFFFFU
@@ -1342,8 +1344,13 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
         return false;
     }
     if (!(flags & (RENDERFLAGS_MIDSCENE | RENDERFLAGS_NODEALLOC))) {
-        if (lock_before != 1) {
-            sgx_b2_skip(kick, "complete_sync_list_lock_not_live", access_dva);
+        /* DDK ReleaseRenderResources stores zero here unconditionally.
+         * A prior completion may already have cleared the lock; that is an
+         * idempotent release, not a reason to leave this CCB slot stuck.
+         */
+        if (lock_before > 1) {
+            sgx_b2_skip(kick, "complete_sync_list_lock_value_invalid",
+                        access_dva);
             return false;
         }
         if (!sgx_b2_complete_store(
@@ -1354,8 +1361,10 @@ static bool sgx_b2_complete_release(ClarionSgxState *s, uint32_t pd,
             return false;
         }
     }
-    if (list_lock_before != 1) {
-        sgx_b2_skip(kick, "complete_render_details_lock_not_live", list_access);
+    /* Same DDK zero-store contract as the device sync-list lock above. */
+    if (list_lock_before > 1) {
+        sgx_b2_skip(kick, "complete_render_details_lock_value_invalid",
+                    list_access);
         return false;
     }
     if (!sgx_b2_complete_store(s, pd, kick, ta_offset, list_access, 0,
@@ -1544,11 +1553,13 @@ static void sgx_b2_dispatch(ClarionSgxState *s, uint32_t pd,
         sgx_b2_skip(kick, "ctl_write_offset_unmapped", ctl_dva);
         return;
     }
-    if (write_offset < read_offset) {
-        sgx_b2_skip(kick, "ta_ccb_wrapped", ctl_dva);
+    if (read_offset > SGX_B2_TA_CCB_MASK ||
+        write_offset > SGX_B2_TA_CCB_MASK) {
+        sgx_b2_skip(kick, "ta_ccb_offset_out_of_range", ctl_dva);
         return;
     }
-    for (off = read_offset, n = 0; off != write_offset; off += size, n++) {
+    for (off = read_offset, n = 0; off != write_offset;
+         off = (off + size) & SGX_B2_TA_CCB_MASK, n++) {
         char extra[96];
 
         if (n >= SGX_B2_WALK_MAX) {
@@ -1567,7 +1578,7 @@ static void sgx_b2_dispatch(ClarionSgxState *s, uint32_t pd,
             sgx_b2_skip(kick, "unexpected_command_size", base_dva + off);
             return;
         }
-        if (size > write_offset - off) {
+        if (size > ((write_offset - off) & SGX_B2_TA_CCB_MASK)) {
             sgx_b2_skip(kick, "command_past_write_offset", base_dva + off);
             return;
         }
@@ -1582,8 +1593,9 @@ static void sgx_b2_dispatch(ClarionSgxState *s, uint32_t pd,
                                          base_dva + off, size)) {
                 return;
             }
-            if (!sgx_b2_complete_store(s, pd, kick, off, ctl_dva + 4,
-                                       off + size, "TA_CCB.ReadOffset",
+            if (!sgx_b2_complete_store(
+                    s, pd, kick, off, ctl_dva + 4,
+                    (off + size) & SGX_B2_TA_CCB_MASK, "TA_CCB.ReadOffset",
                                        "DDK ta.asm TA CCB consume")) {
                 return;
             }
@@ -1655,8 +1667,24 @@ static void sgx_b2_record_store(ClarionSgxState *s, uint32_t dva,
                                uint32_t pa, uint32_t value, unsigned size,
                                bool synthetic)
 {
+    unsigned i;
+
     if (!s->nullrender) {
         return;
+    }
+    /* The guard only needs to know whether an interval has a prior writer.
+     * Keep its latest record instead of consuming one slot per repeated
+     * write to the same physical interval.
+     */
+    for (i = 0; i < s->nb2_stores; i++) {
+        ClarionSgxGuestStore *st = &s->b2_stores[i];
+
+        if (st->pa == pa && st->size == size) {
+            st->dva = dva;
+            st->value = value;
+            st->synthetic = synthetic;
+            return;
+        }
     }
     if (s->nb2_stores >= SGX_B2_STORE_HISTORY) {
         s->b2_store_overflow = true;
