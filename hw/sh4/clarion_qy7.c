@@ -15,6 +15,7 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "hw/dma/clarion_hpbdma.h"
+#include "hw/audio/clarion_hpbif.h"
 #include "hw/misc/unimp.h"
 #include "hw/misc/clarion_qy7_regs.h"
 #include "hw/misc/clarion_usbphy.h"
@@ -140,11 +141,131 @@ typedef struct QY7MachineState {
     uint32_t du_panel_width;
     uint32_t du_panel_height;
     bool tmu_slew_lost_ticks;
+    uint32_t audio_rate;        /* guidance voice rate, Hz */
+    uint32_t audio_buffer_ms;
+    uint32_t ssi_regs[3][16];   /* SSI0-2, cleared on machine reset */
+    uint32_t ssi_rst;           /* SSI module reset latch */
 } QY7MachineState;
 
 typedef struct QY7DispSink {
     ClarionScif *scif;
 } QY7DispSink;
+
+/*
+ * SSI audio block (wavessi1/2.dll "SSI_Init, g_pSSI_TX_RegBase"): three
+ * channels 0x10000 apart (SSICR +0, SSISR +4, SSITDR +8), used through the
+ * area-7 alias 0x1fe00000. Observed guest use (EU 2011 ROM A): SSICR =
+ * 0x1c09c033 to play (EN, transmit, DMEN, 16-bit words) with HPB-DMAC
+ * channel 12 (SSI1) or 13 (SSI2) writing SSITDR, then 0x0009c03a (EN off)
+ * and a poll of SSISR until the unit is idle. Without SSISR the poll never
+ * ends and the voice locks up (ERR_MDL_WAVEDEV). SSISR therefore reads as
+ * idle with data and idle requests pending (IDST, DIRQ, IIRQ), never with
+ * under/overrun. SSITDR of SSI1/SSI2 is covered by a clarion-hpbif sink,
+ * which plays the frames and paces the DMA.
+ */
+#define QY7_SSI_BASE    0xffe00000
+#define QY7_SSI_SIZE    0x30000
+#define QY7_SSISR_IDLE  (BIT(25) | BIT(24) | BIT(0))
+
+static uint64_t qy7_ssi_read(void *opaque, hwaddr addr, unsigned size)
+{
+    QY7MachineState *s = opaque;
+    unsigned ch = addr >> 16, reg = (addr & 0xffff) >> 2;
+
+    if (ch > 2 || reg >= 16) {
+        return 0;
+    }
+    if (reg == 1) {
+        return s->ssi_regs[ch][1] | QY7_SSISR_IDLE;
+    }
+    return s->ssi_regs[ch][reg];
+}
+
+static void qy7_ssi_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+{
+    QY7MachineState *s = opaque;
+    unsigned ch = addr >> 16, reg = (addr & 0xffff) >> 2;
+
+    if (ch > 2 || reg >= 16 || reg == 2) {
+        return;                         /* SSITDR without a sink: dropped */
+    }
+    if (reg == 0 && s->ssi_regs[ch][0] != val) {
+        qemu_log_mask(LOG_UNIMP, "qy7.ssi%u: SSICR 0x%08" PRIx64 "\n",
+                      ch, val);
+    }
+    if (reg == 1) {
+        val = 0;                        /* status bits: write-1-to-clear */
+    }
+    s->ssi_regs[ch][reg] = val;
+}
+
+static const MemoryRegionOps qy7_ssi_ops = {
+    .read = qy7_ssi_read,
+    .write = qy7_ssi_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/*
+ * Module reset register of the SSI units. SSI_Init maps "g_pRST_RegBase" at
+ * phys 0xffcc0000 (the block that also holds the watchdog) and uses +0x24.
+ * module_reset sets the SSI's bit (0x800 SSI1, 0x400 SSI2, 0x1000 SSI0),
+ * sleeps 50 ms and reports "module_reset failure!" unless the bit reads back
+ * set; then it clears it. The driver resets its SSI after every sound, so
+ * without this the voice stops after the first chime. The register is a
+ * plain read-back latch, cleared on machine reset.
+ */
+#define QY7_SSI_RST     0xffcc0024
+
+static uint64_t qy7_rst_read(void *opaque, hwaddr addr, unsigned size)
+{
+    QY7MachineState *s = opaque;
+
+    return s->ssi_rst;
+}
+
+static void qy7_rst_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+{
+    QY7MachineState *s = opaque;
+
+    s->ssi_rst = val;
+}
+
+static const MemoryRegionOps qy7_rst_ops = {
+    .read = qy7_rst_read,
+    .write = qy7_rst_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/* One voice sink per SSI channel, over its SSITDR (P4 and area-7 alias). */
+static void qy7_ssi_sink(MachineState *machine, DeviceState *dmac,
+                         MemoryRegion *ssi, MemoryRegion *ssi_a7,
+                         hwaddr tdr, const char *name)
+{
+    QY7MachineState *s = (QY7MachineState *)machine;
+    DeviceState *sink = qdev_new(TYPE_CLARION_HPBIF);
+    MemoryRegion *fifo, *alias = g_new0(MemoryRegion, 1);
+
+    if (machine->audiodev) {
+        qdev_prop_set_string(sink, "audiodev", machine->audiodev);
+    }
+    qdev_prop_set_uint64(sink, "port", tdr);
+    qdev_prop_set_string(sink, "name", name);
+    qdev_prop_set_uint32(sink, "rate", s->audio_rate);
+    qdev_prop_set_uint32(sink, "buffer-ms", s->audio_buffer_ms);
+    object_property_set_link(OBJECT(sink), "dmac", OBJECT(dmac),
+                             &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(sink), &error_fatal);
+
+    fifo = sysbus_mmio_get_region(SYS_BUS_DEVICE(sink), 0);
+    memory_region_add_subregion_overlap(ssi, tdr - QY7_SSI_BASE, fifo, 1);
+    memory_region_init_alias(alias, OBJECT(sink), "qy7.ssi-tdr-a7", fifo, 0,
+                             memory_region_size(fifo));
+    memory_region_add_subregion_overlap(ssi_a7, tdr - QY7_SSI_BASE, alias, 1);
+}
 
 static void qy7_mcan_inject(void *opaque, uint16_t id, const uint8_t *data,
                             unsigned len);
@@ -261,6 +382,18 @@ static void qy7_machine_instance_init(Object *obj)
 
     s->dipsw = CLARION_QY7_DEFAULT_DIPSW;
     s->tmu_slew_lost_ticks = true;
+    /* 22050 Hz: the rate of the voice archives (T??00000.TTS, GID) */
+    s->audio_rate = 22050;
+    object_property_add_uint32_ptr(obj, "audio-rate", &s->audio_rate,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "audio-rate",
+        "guidance voice sample rate in Hz (default 22050)");
+    s->audio_buffer_ms = 150;
+    object_property_add_uint32_ptr(obj, "audio-buffer-ms",
+                                   &s->audio_buffer_ms,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "audio-buffer-ms",
+        "guidance voice queued before playback starts (default 150)");
     object_property_add_str(obj, "tmu-lost-ticks", qy7_tmu_lost_ticks_get,
                             qy7_tmu_lost_ticks_set);
     object_property_set_description(obj, "tmu-lost-ticks",
@@ -816,12 +949,15 @@ static void qy7_set_micom_antitheft_release(Object *obj, bool value,
 
 typedef struct QY7ResetData {
     SuperHCPU *cpu;
+    QY7MachineState *machine;
 } QY7ResetData;
 
 static void qy7_reset(void *opaque)
 {
     QY7ResetData *reset = opaque;
 
+    memset(reset->machine->ssi_regs, 0, sizeof(reset->machine->ssi_regs));
+    reset->machine->ssi_rst = 0;
     cpu_reset(CPU(reset->cpu));
     reset->cpu->env.pc = 0xa0000000;
 }
@@ -973,6 +1109,39 @@ static void qy7_init(MachineState *machine)
         sysbus_connect_irq(SYS_BUS_DEVICE(dmac), i,
                            clarion_qy7_int2_hpb_channel_irq(int2, i));
     }
+
+    /*
+     * SSI audio block and the guidance voice. Without audiodev= the voice
+     * plays on QEMU's default audio backend.
+     */
+    {
+        MemoryRegion *ssi = g_new0(MemoryRegion, 1);
+        MemoryRegion *ssi_a7 = g_new0(MemoryRegion, 1);
+
+        memory_region_init_io(ssi, NULL, &qy7_ssi_ops, qmachine, "qy7.ssi",
+                              QY7_SSI_SIZE);
+        memory_region_init_io(ssi_a7, NULL, &qy7_ssi_ops, qmachine,
+                              "qy7.ssi-a7",
+                              QY7_SSI_SIZE);
+        qy7_ssi_sink(machine, dmac, ssi, ssi_a7, CLARION_QY7_SSI1_TDR,
+                     "clarion-qy7-ssi1");
+        qy7_ssi_sink(machine, dmac, ssi, ssi_a7, CLARION_QY7_SSI2_TDR,
+                     "clarion-qy7-ssi2");
+        memory_region_add_subregion(sysmem, QY7_SSI_BASE, ssi);
+        memory_region_add_subregion(sysmem, A7ADDR(QY7_SSI_BASE), ssi_a7);
+    }
+    {
+        /* Over the watchdog block, which does not decode +0x24. */
+        MemoryRegion *rst = g_new0(MemoryRegion, 1);
+        MemoryRegion *rst_a7 = g_new0(MemoryRegion, 1);
+
+        memory_region_init_io(rst, NULL, &qy7_rst_ops, qmachine, "qy7.ssi-rst",
+                              4);
+        memory_region_add_subregion_overlap(sysmem, QY7_SSI_RST, rst, 1);
+        memory_region_init_alias(rst_a7, NULL, "qy7.ssi-rst-a7", rst, 0, 4);
+        memory_region_add_subregion_overlap(sysmem, A7ADDR(QY7_SSI_RST),
+                                            rst_a7, 1);
+    }
     tmu012_init_with_lost_tick_policy(
                 sysmem, 0xffd80000,
                 TMU012_FEAT_TOCR | TMU012_FEAT_3CHAN | TMU012_FEAT_EXTCLK,
@@ -982,6 +1151,7 @@ static void qy7_init(MachineState *machine)
                 clarion_qy7_int2_timer_irq(int2, 2), NULL);
     reset = g_new0(QY7ResetData, 1);
     reset->cpu = cpu;
+    reset->machine = qmachine;
     qemu_register_reset(qy7_reset, reset);
     memory_region_init_ram(ram, NULL, "qy7.ram", QY7_RAM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, QY7_RAM_BASE, ram);
@@ -1251,6 +1421,8 @@ static GlobalProperty qy7_compat_props[] = {
 
 static void qy7_machine_init(MachineClass *mc)
 {
+    machine_add_audiodev_property(mc);
+
     mc->desc = "Clarion QY7 (Renesas SH77722 SH-NaviJ2)";
     mc->init = qy7_init;
     mc->default_cpu_type = TYPE_SH77722_CPU;

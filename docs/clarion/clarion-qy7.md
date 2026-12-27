@@ -158,6 +158,67 @@ expected direction. In the diagnostic menu with DIPSW=4, Sensor info shows
 `Vgps` and `Dgps`; these are the GPS speed and Navi-converted course values.
 
 
+## Guidance voice (SSI audio)
+
+The guidance voice plays on the host through QEMU's default audio backend,
+as on QY8 (see "Navigation voice" in `clarion-qy8.md`). Pick a backend with
+`audiodev=ID`, or record it:
+
+```sh
+./build/qemu-clarion ... -audiodev wav,id=snd0,path=voice.wav \
+    -machine clarion-qy7,audiodev=snd0
+```
+
+`wavessi1.dll` and `wavessi2.dll` drive two SSI channels at `0xffe10000`
+and `0xffe20000` (area-7 alias `0x1fe00000`; registers SSICR `+0`, SSISR
+`+4`, SSITDR `+8`). To play, the driver writes SSICR `0x1c09c033`, lets
+HPB-DMAC channel 12 (SSI1) or 13 (SSI2) feed SSITDR from a double buffer
+(DCR `0x00051222`: CT, DIP, 32-bit, module destination), then writes
+`0x0009c03a` and polls SSISR until the unit is idle. Without a model of
+SSISR the poll never ends and the voice locks up (`ERR_MDL_WAVEDEV`).
+
+The machine models SSISR as idle and puts one `clarion-hpbif` sink (the
+QY8 HPBIF3 model) over each SSITDR. It plays the frames and paces its DMA
+channel on the virtual clock, so the guest refills the other plane in time.
+Each 32-bit word is one stereo frame of two 16-bit samples (the guest
+writes the same mono sample twice). This path has no SRC, so the rate is a
+machine property:
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `audiodev` | unset | `-audiodev` backend for the voice; unset uses QEMU's default backend |
+| `audio-rate` | `22050` | voice sample rate in Hz, the rate of the voice archives (`T??00000.TTS`, GID) |
+| `audio-buffer-ms` | `150` | voice queued before playback starts |
+
+`-trace clarion_hpbdma_block` logs every DMA block on channels 12 and 13.
+
+The driver writes both DMA sets, starts with `DMEN | DNXT` and refills set 0
+at the first interrupt, so the voice channels start on set 0. Starting on
+set 1, as the other QY7 channels do, had the driver rewrite the set being
+played, and every 4096-frame buffer began with an audible click.
+
+Two more parts of the driver's stop and restart sequence are modelled:
+
+- `module_txstop` writes DQEND while the last set is still playing, masks
+  the channel in DINTMR and then requires the channel's end bit in DINTSR
+  (`dmac_IsFinished`), else it logs `module_txstop: error DMAC Finished`
+  and `ERR_MDL_WAVEDEV`. On DQEND the rest of the set is sent at once and
+  the end bit is set without raising the interrupt, which the driver's
+  interrupt thread would otherwise take first.
+- After each sound the driver resets its SSI through the register at
+  `0xffcc0024` (`g_pRST_RegBase`, the block that also holds the watchdog):
+  it sets the unit's bit (`0x800` SSI1, `0x400` SSI2), sleeps 50 ms and
+  logs `module_reset failure!` unless the bit reads back set. The machine
+  keeps the written value there.
+
+Checked with a `QY7200ND` NAND dump: on an EU 2011 card (recorded GID
+voice) a route in London plays "Proceed to the highlighted route, starting
+route guidance to your destination." On a US 2011 card, with SRAM area 0
+(`0x400000`-`0x45ffff`) erased, the route in Louisville is spoken with the
+street names from text-to-speech ("Left turn at the end of the road onto
+East Chestnut Street"). With the user settings that NAND dump carried, the
+same card played only the chime before each prompt.
+
 ## Front-panel keys
 
 QEMU key-down and key-up events become command `0x34` frames. The high bit in

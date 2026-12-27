@@ -13,6 +13,11 @@
  * when it would on the board, whatever the host plays. A ring between the
  * port and the audio backend absorbs the jitter of the two clocks.
  *
+ * The QY7 (SH-4) board has no SRC on this path: wavessi1/2.dll feed SSI1
+ * and SSI2 through HPB-DMAC channels 12 and 13 with the same word format.
+ * The QY7 machine creates one sink per channel, attached under the SSITDR
+ * address ("port") with a fixed "rate".
+ *
  * Input rate: the guest writes SRC3 IFSVR = 2^22 * fin / fout (rcar/src.c),
  * here 0x200000, so fin = fout / 2. No register gives fout, because the audio
  * clock comes from a board oscillator. SRC2 is set up for 8000 Hz in with
@@ -55,6 +60,8 @@ struct ClarionHpbifState {
     SWVoiceOut *voice;
     QEMUTimer *tick;
 
+    uint64_t port;                          /* DMA module address */
+    char *name;
     uint32_t rate_override;
     uint32_t buffer_ms;
     uint32_t ifsvr;
@@ -136,7 +143,7 @@ static void hpbif_open(ClarionHpbifState *s, uint32_t rate)
     if (!s->audio_be) {
         return;
     }
-    s->voice = audio_be_open_out(s->audio_be, s->voice, "clarion-hpbif3", s,
+    s->voice = audio_be_open_out(s->audio_be, s->voice, s->name, s,
                                  hpbif_out, &as);
     s->active = false;
     trace_clarion_hpbif_rate(rate, s->ifsvr);
@@ -177,7 +184,7 @@ static void hpbif_tick(void *opaque)
     s->in_tick = true;
     do {
         before = s->credit;
-        clarion_hpbdma_module_poke(s->dmac, CLARION_HPBIF3_BASE);
+        clarion_hpbdma_module_poke(s->dmac, s->port);
     } while (s->credit && s->credit != before);
     s->in_tick = false;
 
@@ -315,22 +322,32 @@ static void clarion_hpbif_realize(DeviceState *dev, Error **errp)
         }
     }
 
+    if (!s->name) {
+        s->name = g_strdup("clarion-hpbif3");
+    }
     memory_region_init_io(&s->fifo_mr, OBJECT(dev), &hpbif_fifo_ops, s,
-                          "clarion-hpbif3.fifo", 4);
+                          "clarion-hpbif.fifo", 4);
     memory_region_init_io(&s->ifsvr_mr, OBJECT(dev), &hpbif_ifsvr_ops, s,
-                          "clarion-hpbif3.src-ifsvr", 4);
+                          "clarion-hpbif.src-ifsvr", 4);
     sysbus_init_mmio(sbd, &s->fifo_mr);
     sysbus_init_mmio(sbd, &s->ifsvr_mr);
 
     s->tick = timer_new_ms(QEMU_CLOCK_VIRTUAL, hpbif_tick, s);
     hpbif_open(s, hpbif_rate(s));
-    clarion_hpbdma_module_attach(s->dmac, CLARION_HPBIF3_BASE, hpbif_ready, s);
+    clarion_hpbdma_module_attach(s->dmac, s->port, hpbif_ready, s);
 }
 
 static const Property clarion_hpbif_props[] = {
     DEFINE_AUDIO_PROPERTIES(ClarionHpbifState, audio_be),
     DEFINE_PROP_LINK("dmac", ClarionHpbifState, dmac, TYPE_CLARION_HPBDMA,
                      DeviceState *),
+    /*
+     * DMA module address the sink paces. QY7 uses one sink per SSI channel,
+     * keyed by its SSITDR (the SSI there has no SRC, so it sets "rate").
+     */
+    DEFINE_PROP_UINT64("port", ClarionHpbifState, port, CLARION_HPBIF3_BASE),
+    /* audio backend voice name */
+    DEFINE_PROP_STRING("name", ClarionHpbifState, name),
     /* 0 = from SRC3 IFSVR */
     DEFINE_PROP_UINT32("rate", ClarionHpbifState, rate_override, 0),
     /* audio queued before playback starts */
