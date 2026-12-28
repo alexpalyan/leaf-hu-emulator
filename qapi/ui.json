@@ -1394,6 +1394,10 @@
 # @zoom-interpolation: Apply interpolation to smooth output when
 #     zoom-to-fit is enabled.  Defaults to "off".  (Since 9.0)
 #
+# @app-nap: Allow macOS App Nap when QEMU is in the background.
+#     Defaults to "on".  Turn off to keep guest timers active in the
+#     background, at the cost of increased host CPU use.  (Since 11.2)
+#
 # Since: 7.0
 ##
 { 'struct': 'DisplayCocoa',
@@ -1402,7 +1406,8 @@
       '*full-grab': 'bool',
       '*swap-opt-cmd': 'bool',
       '*zoom-to-fit': 'bool',
-      '*zoom-interpolation': 'bool'
+      '*zoom-interpolation': 'bool',
+      '*app-nap': 'bool'
   } }
 
 ##

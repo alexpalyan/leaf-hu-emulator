@@ -100,6 +100,7 @@ static QKbdState *kbd;
 static int cursor_hide = 1;
 static int left_command_key_enabled = 1;
 static bool swap_opt_cmd;
+static bool cocoa_disable_app_nap;
 
 static CGInterpolationQuality zoom_interpolation = kCGInterpolationNone;
 static NSTextField *pauseLabel;
@@ -1903,8 +1904,21 @@ static void cocoa_clipboard_request(QemuClipboardInfo *info,
 
 static int cocoa_main(void)
 {
+    id activity = nil;
+
+    if (cocoa_disable_app_nap) {
+        activity = [[[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep |
+                                      NSActivityLatencyCritical)
+                             reason:@"QEMU guest timers"] retain];
+    }
+
     COCOA_DEBUG("Main thread: entering OSX run loop\n");
     [NSApp run];
+    if (activity) {
+        [[NSProcessInfo processInfo] endActivity:activity];
+        [activity release];
+    }
     COCOA_DEBUG("Main thread: left OSX run loop, which should never happen\n");
 
     abort();
@@ -1983,6 +1997,9 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
     NSAutoreleasePool * pool = [[NSAutoreleasePool alloc] init];
 
     COCOA_DEBUG("qemu_cocoa: cocoa_display_init\n");
+
+    cocoa_disable_app_nap = opts->u.cocoa.has_app_nap &&
+                            !opts->u.cocoa.app_nap;
 
     // Pull this console process up to being a fully-fledged graphical
     // app with a menubar and Dock icon
