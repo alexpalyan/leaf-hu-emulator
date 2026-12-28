@@ -48,7 +48,12 @@ RUN curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-2.30.
     && cd SDL2-2.30.9 && ./configure --prefix=/opt/deps -q --disable-static \
         --disable-video-wayland --disable-video-opengles --disable-pulseaudio \
     && make -j"$(nproc)" -s install && cd .. && rm -rf SDL2-2.30.9
-RUN curl -fsSL https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.8.0/libslirp-v4.8.0.tar.gz | tar xz \
+RUN curl -fsSL https://deb.debian.org/debian/pool/main/libs/libslirp/libslirp_4.8.0.orig.tar.bz2 \
+        -o libslirp_4.8.0.orig.tar.bz2 \
+    && { echo "1c2e3d30e41a055ed41f9d0b3234d0d143bc28f5ad84bb101413f830844df757  libslirp_4.8.0.orig.tar.bz2" \
+        | sha256sum -c - || { echo "libslirp 4.8.0 archive checksum mismatch" >&2; exit 1; }; } \
+    && tar xjf libslirp_4.8.0.orig.tar.bz2 \
+    && rm libslirp_4.8.0.orig.tar.bz2 \
     && cd libslirp-v4.8.0 && meson setup _b --prefix=/opt/deps --libdir=lib \
         --buildtype=release \
     && { ninja -C _b install > /tmp/l 2>&1 || { tail -60 /tmp/l; false; }; } \
