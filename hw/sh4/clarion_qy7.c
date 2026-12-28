@@ -1,6 +1,8 @@
 /* Clarion QY7 bootloader machine. */
 #include "qemu/osdep.h"
 #include <math.h>
+#include "exec/icount.h"
+#include "hw/core/cpu.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
@@ -43,8 +45,11 @@
 #include "target/sh4/cpu.h"
 #include "qom/object.h"
 #include "system/address-spaces.h"
+#include "system/cpus.h"
+#include "system/replay.h"
 #include "system/reset.h"
 #include "system/system.h"
+#include "trace.h"
 
 #define QY7_FLASH_SIZE (8 * MiB)
 #define QY7_RAM_BASE 0x08000000
@@ -99,6 +104,11 @@
 #define QY7_DU_BASE 0xfff80000
 #define QY7_2DG_BASE 0xffe80000
 
+#define QY7_PACE_PERIOD_NS (10 * SCALE_MS)
+#define QY7_PACE_AHEAD_NS  (2 * SCALE_MS)
+#define QY7_PACE_LAG_NS    (100 * SCALE_MS)
+#define QY7_PACE_MAX_SLEEP_US (20 * 1000)
+
 typedef struct QY7MachineState {
     MachineState parent_obj;
     uint8_t dipsw;
@@ -110,6 +120,13 @@ typedef struct QY7MachineState {
     double gps_speed_kmh;
     double gps_course;
     bool wdt_enabled;
+    bool pace;
+    bool pace_anchor_valid;
+    bool pace_work_pending;
+    QEMUTimer *pace_timer;
+    int64_t pace_virt0_ns;
+    int64_t pace_rt0_ns;
+    uint32_t pace_sleep_us;
     uint16_t status0_inputs;
     bool reverse;
     bool illumination;
@@ -282,6 +299,79 @@ static void qy7_get_gps_course(Object *obj, Visitor *v, const char *name,
 static void qy7_set_gps_course(Object *obj, Visitor *v, const char *name,
                                void *opaque, Error **errp);
 
+static void qy7_pace_noop(CPUState *cpu, run_on_cpu_data data)
+{
+    /* Keep cpu_thread_is_idle() false while the pacing work sleeps. */
+    (void)cpu;
+    (void)data;
+}
+
+static void qy7_pace_sleep(CPUState *cpu, run_on_cpu_data data)
+{
+    QY7MachineState *s = data.host_ptr;
+    int64_t start_us = g_get_monotonic_time();
+
+    /*
+     * cpu_thread_is_idle() checks work_list, and process_queued_cpu_work()
+     * removes the item before calling func.
+     * This work runs with the BQL held.  Leave a no-op on the CPU work queue
+     * before releasing the BQL: sleep=off must not warp virtual time during
+     * the wait.  Releasing the BQL lets the main loop service UI and display.
+     */
+    async_run_on_cpu(cpu, qy7_pace_noop, RUN_ON_CPU_NULL);
+    bql_unlock();
+    g_usleep(s->pace_sleep_us);
+    bql_lock();
+    trace_qy7_pace_sleep(g_get_monotonic_time() - start_us);
+    s->pace_work_pending = false;
+}
+
+static void qy7_pace_timer(void *opaque)
+{
+    QY7MachineState *s = opaque;
+    int64_t virt_now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t rt_now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL_RT);
+    int64_t ahead_ns;
+    uint32_t sleep_us;
+
+    if (!s->pace || !icount_enabled()) {
+        return;
+    }
+
+    timer_mod_ns(s->pace_timer, virt_now_ns + QY7_PACE_PERIOD_NS);
+    if (!s->pace_anchor_valid) {
+        s->pace_virt0_ns = virt_now_ns;
+        s->pace_rt0_ns = rt_now_ns;
+        s->pace_anchor_valid = true;
+        trace_qy7_pace_tick(0);
+        return;
+    }
+
+    ahead_ns = (virt_now_ns - s->pace_virt0_ns) -
+               (rt_now_ns - s->pace_rt0_ns);
+    trace_qy7_pace_tick(ahead_ns);
+
+    if (ahead_ns < -QY7_PACE_LAG_NS) {
+        trace_qy7_pace_rebase(ahead_ns);
+        s->pace_virt0_ns = virt_now_ns;
+        s->pace_rt0_ns = rt_now_ns;
+        return;
+    }
+
+    if (ahead_ns <= QY7_PACE_AHEAD_NS || s->pace_work_pending) {
+        return;
+    }
+
+    sleep_us = MIN(ahead_ns / SCALE_US, QY7_PACE_MAX_SLEEP_US);
+    if (!sleep_us) {
+        return;
+    }
+
+    s->pace_sleep_us = sleep_us;
+    s->pace_work_pending = true;
+    async_run_on_cpu(first_cpu, qy7_pace_sleep, RUN_ON_CPU_HOST_PTR(s));
+}
+
 static char *qy7_tmu_lost_ticks_get(Object *obj, Error **errp)
 {
     QY7MachineState *s = (QY7MachineState *)obj;
@@ -382,6 +472,7 @@ static void qy7_machine_instance_init(Object *obj)
 
     s->dipsw = CLARION_QY7_DEFAULT_DIPSW;
     s->tmu_slew_lost_ticks = true;
+    s->pace = true;
     /* 22050 Hz: the rate of the voice archives (T??00000.TTS, GID) */
     s->audio_rate = 22050;
     object_property_add_uint32_ptr(obj, "audio-rate", &s->audio_rate,
@@ -1413,6 +1504,15 @@ static void qy7_init(MachineState *machine)
     create_unimplemented_device("qy7.intc-usermask", 0xffd30000, 0x1000);
     create_unimplemented_device("qy7.intc2", 0xffd40000, 0x1000);
 
+    if (qmachine->pace && icount_enabled() &&
+        replay_mode == REPLAY_MODE_NONE) {
+        qmachine->pace_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                            qy7_pace_timer, qmachine);
+        timer_mod_ns(qmachine->pace_timer,
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                     QY7_PACE_PERIOD_NS);
+    }
+
 }
 
 static GlobalProperty qy7_compat_props[] = {
@@ -1461,6 +1561,11 @@ static void qy7_machine_class_init(ObjectClass *oc, const void *data)
         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "wdt",
         "Enable QY7 WDT counting (default on; off freezes the WDT timer)");
+    object_class_property_add_bool_ptr(
+        oc, "pace", offsetof(QY7MachineState, pace), OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "pace",
+        "Pace QY7 virtual time toward host time when icount is enabled "
+        "(default on; off disables pacing)");
     object_class_property_add(oc, "speed-kmh", "uint32", qy7_get_speed_kmh,
                               qy7_set_speed_kmh, NULL, NULL);
     object_class_property_set_description(
