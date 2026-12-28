@@ -6,3 +6,8 @@ sh7750_portb(uint16_t prev, uint16_t cur, uint16_t pdtr, uint16_t pctr) "portb c
 qy7_wdt_timeout(uint64_t guest_ns, bool manual_reset, uint32_t pclk_hz, uint32_t wdtst, uint32_t wtbst) "watchdog timeout (guest_ns=%" PRIu64 " ns manual_reset=%d pclk=%u Hz wdtst=0x%x wtbst=0x%x)"
 qy7_wdt_feed(uint64_t guest_ns, uint32_t wdtst, uint32_t wtbst) "watchdog feed (guest_ns=%" PRIu64 " ns wdtst=0x%x wtbst=0x%x)"
 qy7_wdt_wtcsr_write(uint64_t guest_ns, uint32_t value) "WTCSR write (guest_ns=%" PRIu64 " ns value=0x%x)"
+
+# clarion_qy7.c
+qy7_pace_tick(int64_t ahead_ns) "virtual clock ahead=%" PRId64 " ns"
+qy7_pace_sleep(int64_t sleep_us) "vCPU pace sleep=%" PRId64 " us"
+qy7_pace_rebase(int64_t ahead_ns) "pace baseline shifted after lag=%" PRId64 " ns"

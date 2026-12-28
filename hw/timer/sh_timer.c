@@ -40,6 +40,7 @@ typedef struct {
     uint32_t tcr;
     uint32_t tcpr;
     int freq;
+    int tick_freq;
     int int_level;
     int old_level;
     int feat;
@@ -60,6 +61,17 @@ static void sh_timer_update(SHTimerState *s)
     }
     s->old_level = s->int_level;
     s->int_level = new_level;
+}
+
+static uint64_t sh_timer_lost_ticks_limit(const SHTimerState *s)
+{
+    uint64_t count = (uint64_t)s->tcor + 1;
+
+    if (s->tick_freq <= 0) {
+        return 1;
+    }
+    /* Keep at most about 100 ms of nominal timer expirations. */
+    return MAX((uint64_t)s->tick_freq / count / 10, 1);
 }
 
 static uint32_t sh_timer_read(void *opaque, hwaddr offset)
@@ -102,15 +114,9 @@ static void sh_timer_write(void *opaque, hwaddr offset, uint32_t value)
         ptimer_set_count(s->timer, s->tcnt);
         ptimer_transaction_commit(s->timer);
         break;
-    case OFFSET_TCR:
-        ptimer_transaction_begin(s->timer);
-        if (s->enabled) {
-            /*
-             * Pause the timer if it is running. This may cause some inaccuracy
-             * due to rounding, but avoids a whole lot of other messiness
-             */
-            ptimer_stop(s->timer);
-        }
+    case OFFSET_TCR: {
+        uint32_t old_tcr = s->tcr;
+
         freq = s->freq;
         /* ??? Need to recalculate expiry time after changing divisor.  */
         switch (value & TIMER_TCR_TPSC) {
@@ -185,19 +191,31 @@ static void sh_timer_write(void *opaque, hwaddr offset, uint32_t value)
                           "%s: Reserved TCR bits set\n", __func__);
         }
         s->tcr = value;
-        ptimer_set_limit(s->timer, s->tcor, 0);
-        ptimer_set_freq(s->timer, freq);
-        if (s->enabled) {
-            /* Restart the timer if still enabled.  */
-            ptimer_run(s->timer, 0);
+        if ((old_tcr ^ s->tcr) & TIMER_TCR_TPSC) {
+            ptimer_transaction_begin(s->timer);
+            if (s->enabled) {
+                /* Pause only when changing the timer's input frequency. */
+                ptimer_stop(s->timer);
+            }
+            ptimer_set_limit(s->timer, s->tcor, 0);
+            ptimer_set_freq(s->timer, freq);
+            s->tick_freq = freq;
+            if (s->enabled) {
+                ptimer_run(s->timer, 0);
+            }
+            ptimer_transaction_commit(s->timer);
         }
-        ptimer_transaction_commit(s->timer);
-        if (clear_unf && s->slew_lost_ticks && s->lost_ticks) {
+        if (clear_unf && s->slew_lost_ticks &&
+            (s->tcr & TIMER_TCR_UNIE) && s->lost_ticks) {
             sh_timer_update(s);
             s->lost_ticks--;
             s->int_level = 1;
         }
+        if (!(s->tcr & TIMER_TCR_UNIE)) {
+            s->lost_ticks = 0;
+        }
         break;
+    }
     case OFFSET_TCPR:
         if (s->feat & TIMER_FEAT_CAPT) {
             s->tcpr = value;
@@ -219,6 +237,7 @@ static void sh_timer_start_stop(void *opaque, int enable)
     ptimer_transaction_begin(s->timer);
     if (s->enabled && !enable) {
         ptimer_stop(s->timer);
+        s->lost_ticks = 0;
     }
     if (!s->enabled && enable) {
         ptimer_run(s->timer, 0);
@@ -232,7 +251,8 @@ static void sh_timer_tick(void *opaque)
     SHTimerState *s = opaque;
 
     if (s->int_level) {
-        if (s->slew_lost_ticks && s->lost_ticks < UINT64_MAX) {
+        if (s->slew_lost_ticks && (s->tcr & TIMER_TCR_UNIE) &&
+            s->lost_ticks < sh_timer_lost_ticks_limit(s)) {
             s->lost_ticks++;
         }
         return;
@@ -248,6 +268,7 @@ static void *sh_timer_init(uint32_t freq, int feat, bool slew_lost_ticks,
 
     s = g_malloc0(sizeof(*s));
     s->freq = freq;
+    s->tick_freq = freq;
     s->feat = feat;
     s->tcor = 0xffffffff;
     s->tcnt = 0xffffffff;

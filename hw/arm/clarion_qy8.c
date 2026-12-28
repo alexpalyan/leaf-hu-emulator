@@ -819,14 +819,17 @@ static void qy8_tmu_chan_update_irq(Qy8TmuChan *c)
     qemu_set_irq(c->irq, (c->tcr & TCR_UNF) && (c->tcr & TCR_UNIE));
 }
 
+static uint64_t qy8_tmu_lost_ticks_limit(const Qy8TmuChan *c);
+
 static void qy8_tmu_tick(void *opaque)
 {
     Qy8TmuChan *c = opaque;
 
     trace_qy8_tmu_tick(c->channel, !!(c->tcr & TCR_UNF), c->lost_ticks);
     /* Count only timer callbacks whose UNF cannot reach the guest yet. */
-    if ((c->tcr & TCR_UNF) && c->slew_lost_ticks) {
-        if (c->lost_ticks < UINT64_MAX) {
+    if ((c->tcr & TCR_UNF) && c->slew_lost_ticks &&
+        (c->tcr & TCR_UNIE)) {
+        if (c->lost_ticks < qy8_tmu_lost_ticks_limit(c)) {
             c->lost_ticks++;
         }
         return;
@@ -845,6 +848,14 @@ static uint32_t qy8_tmu_freq(const Qy8TmuChan *c)
     return QY8_PCLK / div[c->tcr & TCR_TPSC];
 }
 
+static uint64_t qy8_tmu_lost_ticks_limit(const Qy8TmuChan *c)
+{
+    uint64_t count = (uint64_t)c->tcor + 1;
+
+    /* Keep at most about 100 ms of nominal timer expirations. */
+    return MAX((uint64_t)qy8_tmu_freq(c) / count / 10, 1);
+}
+
 static void qy8_tmu_chan_restart(Qy8TmuChan *c, bool run)
 {
     ptimer_transaction_begin(c->ptimer);
@@ -854,6 +865,7 @@ static void qy8_tmu_chan_restart(Qy8TmuChan *c, bool run)
         ptimer_run(c->ptimer, 0);
     } else {
         ptimer_stop(c->ptimer);
+        c->lost_ticks = 0;
     }
     ptimer_transaction_commit(c->ptimer);
     c->running = run;
@@ -923,18 +935,24 @@ static void qy8_tmu_write(void *opaque, hwaddr addr, uint64_t val,
             return;
         }
         if (addr == b + 8) {
+            uint32_t old_tcr = c->tcr;
+
             /* Clear UNF by writing zero to this bit. */
             if (val & TCR_UNF) {
                 c->tcr = (val & ~TCR_UNF) | (c->tcr & TCR_UNF);
             } else {
                 c->tcr = val & ~TCR_UNF;
                 qy8_tmu_chan_update_irq(c);
-                if (c->lost_ticks) {
+                if ((c->tcr & TCR_UNIE) && c->slew_lost_ticks &&
+                    c->lost_ticks) {
                     c->lost_ticks--;
                     c->tcr |= TCR_UNF;
                 }
             }
-            if (c->running) {
+            if (!(c->tcr & TCR_UNIE)) {
+                c->lost_ticks = 0;
+            }
+            if (c->running && ((old_tcr ^ c->tcr) & TCR_TPSC)) {
                 ptimer_transaction_begin(c->ptimer);
                 ptimer_set_freq(c->ptimer, qy8_tmu_freq(c));
                 ptimer_transaction_commit(c->ptimer);

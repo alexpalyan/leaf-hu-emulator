@@ -132,10 +132,16 @@ What the launcher sets up unless you override it:
   ``-nographic`` turns this off;
 * on macOS, a visible mouse pointer over the window
   (``-display cocoa,show-cursor=on``); a click is a touch;
+  macOS may throttle QEMU timers while the window is in the background;
+  ``-display cocoa,show-cursor=on,app-nap=off`` keeps them active at the cost
+  of host CPU, which is useful for background measurements.
 * for QY7221NL, ``-icount shift=2,sleep=off``. WinCE's idle-time TMU0
   wakeups can be late with ``sleep=on``, and the guest clock does not account
   for the elapsed time. Pass your own ``-icount`` to override this default;
   for example, ``-icount shift=2,sleep=on`` opts back into sleeping.
+  The QY7 ``pace`` machine property defaults to on when icount is active;
+  use ``-machine pace=off`` to disable host-time pacing (it is disabled in
+  record/replay mode).
 
 The QY8 screen is not immediate: the consent screen appears after roughly
 45 to 100 seconds, depending on the host.
