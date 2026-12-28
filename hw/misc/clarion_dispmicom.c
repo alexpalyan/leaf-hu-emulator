@@ -219,6 +219,7 @@ struct ClarionDispMicomState {
     bool touch_down;
     bool touch_dirty;
     bool can_key_input;
+    bool keys_470;              /* 470-2754-05 key codes on any chip profile */
     QemuInputHandlerState *key_input_handler;
     uint32_t key_down_mask;
     ClarionDispMicomCanKey can_key;
@@ -720,6 +721,8 @@ static bool disp_knob_key(ClarionDispMicomState *s, QemuInputEvent *evt)
  * path when can-key-input=on instead of a panel frame; on the row/jpn panels
  * only those without a panel code are (STATUS, ZERO EMISSION). Panel frames go
  * through disp_queue, which applies the chip profile's ACK policy.
+ * keys-470=on picks the 470-2754-05 codes without changing the chip profile:
+ * the QY8 G214 units have that frame, with MAP and MENU on the MCAN panel.
  */
 static void disp_key_event(DeviceState *dev, QemuConsole *src,
                            QemuInputEvent *evt)
@@ -748,7 +751,7 @@ static void disp_key_event(DeviceState *dev, QemuConsole *src,
     if (!k) {
         return;
     }
-    if (s->chip->key_col == DISP_KEYS_470_2754_05) {
+    if (s->chip->key_col == DISP_KEYS_470_2754_05 || s->keys_470) {
         code = k->code_470;
         if (code == NO_CODE || (k->via_mcan && !s->can_key_input)) {
             return;
@@ -1020,6 +1023,7 @@ static const Property clarion_dispmicom_props[] = {
     DEFINE_PROP_BOOL("touch-input", ClarionDispMicomState, touch_input, false),
     DEFINE_PROP_BOOL("can-key-input", ClarionDispMicomState, can_key_input,
                      false),
+    DEFINE_PROP_BOOL("keys-470", ClarionDispMicomState, keys_470, false),
 };
 
 static void clarion_dispmicom_class_init(ObjectClass *klass, const void *data)
