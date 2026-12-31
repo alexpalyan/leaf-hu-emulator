@@ -18,6 +18,7 @@ NOR` prints the model and firmware build to report.
 | QY8600NE | ZE1 | USA | `G218NNNI.161` |
 | QY8602NA | ZE1 | EUR | `G218ENNI.094` |
 | QY8602NB | ZE1 | EUR | `G218ENNI.120` |
+| QY8602NC | ZE1 | EUR | `G218ENNI.120` |
 | QY8605NB | ZE1 | JPN | `G218JNNI.271` |
 | QY8652NB | ZE1 | EUR | `G218ENNI.120` |
 

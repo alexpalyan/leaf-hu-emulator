@@ -179,7 +179,7 @@ clarion-qy8: unit model QY8252NF, firmware G214ELNI.112, board g214 (auto), TMA6
 | Firmware build | `board` | Touch controller | Units seen |
 |---|---|---|---|
 | `G214…` | `g214` | TMA616 at `0x67` | QY8202NA, QY8202NC, QY8252NF (2014-2017 Leaf), QY8202PB (e-NV200) |
-| `G218…` | `g218` | TMA460 at `0x24` | QY8652NB, QY8602NB, QY8600NE (2018+ Leaf, ZE1) |
+| `G218…` | `g218` | TMA460 at `0x24` | QY8652NB, QY8602NB, QY8602NC, QY8600NE (2018+ Leaf, ZE1) |
 
 With `auto`, an image whose NK2 header names no known build is an error;
 name the board explicitly to run it anyway (for example a damaged or erased
