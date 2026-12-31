@@ -853,7 +853,6 @@ int qy8r_draw_arrays(void *p, int mode, int first, int count)
         return 0;
     }
     glDrawArrays((GLenum)mode, first, count);
-    glFinish();
     return glok(c, "draw arrays");
 }
 int qy8r_blend_state(void *p, int enable, int sr, int dr, int sa, int da,

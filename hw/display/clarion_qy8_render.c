@@ -292,6 +292,12 @@ static gboolean
     present_enabled; /* Present qy8r output in the guest WSEGL buffer. */
 static gboolean service_draws;
 
+/* Reading the target back per draw is slow; only the log and dumps need it. */
+static gboolean diagnostics_enabled(void)
+{
+    return out || dump_directory;
+}
+
 typedef void *(*QOpen)(char *, size_t);
 typedef void (*QClose)(void *);
 typedef void *(*QProgramCreate)(void *, const uint8_t *, size_t,
@@ -894,11 +900,14 @@ static gboolean prepare_draw_capture(DrawCapture *draw)
     if (!q_target_bind(mirror_ctx, mirror_target)) {
         return mirror_fail("bind current surface target");
     }
-    draw->bytes = (size_t)draw->surface->width * draw->surface->height * 4;
-    draw->before = g_malloc0(draw->bytes);
-    draw->after = g_malloc0(draw->bytes);
-    if (!q_read_rect(mirror_ctx, mirror_target, draw->before, draw->bytes)) {
-        return mirror_fail("read target before draw");
+    if (diagnostics_enabled()) {
+        draw->bytes = (size_t)draw->surface->width * draw->surface->height * 4;
+        draw->before = g_malloc0(draw->bytes);
+        draw->after = g_malloc0(draw->bytes);
+        if (!q_read_rect(mirror_ctx, mirror_target, draw->before,
+                         draw->bytes)) {
+            return mirror_fail("read target before draw");
+        }
     }
     if (!q_begin_draw(mirror_ctx, mirror_program) ||
         !q_viewport(mirror_ctx, viewport[0], viewport[1], viewport[2],
@@ -1001,7 +1010,8 @@ static gboolean execute_draw_capture(DrawCapture *draw)
     if (!q_blend(mirror_ctx, blend_enabled, blend_func[0], blend_func[1],
                  blend_func[2], blend_func[3], blend_color) ||
         !q_draw(mirror_ctx, (int)draw->mode, 0, (int)draw->count) ||
-        !q_read_rect(mirror_ctx, mirror_target, draw->after, draw->bytes)) {
+        (draw->after && !q_read_rect(mirror_ctx, mirror_target, draw->after,
+                                     draw->bytes))) {
         return mirror_fail("draw/read target");
     }
     if (draw->texture && draw->texture->image) {
@@ -1135,11 +1145,11 @@ static gboolean capture_draw(uint64_t call_id, uint32_t mode, uint32_t first,
     if (ok) {
         ok = execute_draw_capture(&draw);
     }
-    if (ok) {
+    if (ok && diagnostics_enabled()) {
         measure_draw_changes(&draw);
         ok = write_draw_mask(&draw);
     }
-    if (ok) {
+    if (ok && diagnostics_enabled()) {
         GString *event = g_string_new(NULL);
         append_draw_capture(event, &draw);
         emit(event);
@@ -1431,6 +1441,9 @@ static void present_frame(uint32_t handle)
     convert_present_pixels(rgba, pixels, buffer.width, buffer.height);
     PresentWrite write =
         write_present_pixels(buffer.linear, pixels, byte_count);
+    if (!diagnostics_enabled()) {
+        return;
+    }
     g_autofree char *rgba_hash = sha256_data(rgba, rgba_size);
     g_autofree char *pixels_hash = sha256_data(pixels, byte_count);
     emit_present_write(handle, &buffer, &write, byte_count, rgba_hash,
