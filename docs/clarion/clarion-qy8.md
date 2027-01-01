@@ -634,12 +634,13 @@ on the first key, then the press/release pair `04 <seq> 40 0d <code|80>`,
 `04 <seq> 40 0d <code>`. Other frames the head unit sends to the panel are
 logged with `-d guest_errors`.
 
-G214 units ack the `row` and `jpn` codes and do nothing with them. On those
-boards the machine sets `keys-470=on` on the panel micom, and the host keys
-use the 470-2754-05 codes of the QY7 table: `M` (`0x0c`) and `N` (`0x44`) go
-through the MCAN switch panel like STATUS and ZERO EMISSION, and `D` is panel
-code `0x01`. Keys without a code in that column (`Esc`, `C`, `A`, `[`, `]`,
-`F1`..`F9`) send nothing. The knobs and `O` are unchanged.
+G214 units ack the panel codes for MAP and MENU and do nothing with them. On
+those boards the machine sets `mcan-map-menu=on` on the panel micom, so `M`
+(`0x0c`) and `N` (`0x44`) go through the MCAN switch panel with their
+470-2754-05 codes, like STATUS and ZERO EMISSION. Every other key, `F1`..`F9`
+included, sends the same panel frame as on G218, so `F1` and `F4` do not open
+MENU or the map there. On a QY8202NA, `C` and `F5` (`0x01`) work as the
+day/night button.
 
 Keys can also be injected over QMP: `qom-set` on `/machine/panel-micom` with
 `key="CODE[,HOLD_MS]"` (hex matrix code, default hold 150 ms) or a raw frame
