@@ -656,6 +656,11 @@ Other boards ignore those keys. On a QY8202NA `R` steps through FM, DAB and AM,
 `I` opens DISC ("Disc read error" with no disc) and `X` steps through Bluetooth
 Audio and AUX.
 
+The QY86 front (2018+ Leaf) has MENU, MAP, day/night, AUDIO, CAMERA, SEEK,
+BACK and the two knobs, all on the panel micom. It has no STATUS or ZERO
+EMISSION button: on a QY8602NB `T` and `Z` send their MCAN codes and nothing
+happens.
+
 Keys can also be injected over QMP: `qom-set` on `/machine/panel-micom` with
 `key="CODE[,HOLD_MS]"` (hex matrix code, default hold 150 ms) or a raw frame
 body with `frame="35 01 00"`. A zoom knob and the remaining bezel keys have
