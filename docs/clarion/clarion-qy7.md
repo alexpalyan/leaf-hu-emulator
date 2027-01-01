@@ -219,6 +219,24 @@ street names from text-to-speech ("Left turn at the end of the road onto
 East Chestnut Street"). With the user settings that NAND dump carried, the
 same card played only the chime before each prompt.
 
+## Audio sources
+
+The unit asks its audio unit for a source through the board micom:
+
+| Request | Sent for | Answer |
+|---|---|---|
+| `20 71 00 00 00 00 1a 02` | RADIO | `40 00 71 00 00 07 00 ff 00 00` |
+| `20 71 00 00 00 00 1a 03` | CD | the same with `0b` in place of `07` |
+| `20 71 00 00 00 00 1a 05` | AUX | the same with `7e` |
+| `20 71 00 00 00 00 01 00` | POWER while the audio is off | the last source, radio at first |
+| `20 71 00 00 00 00 02` | POWER while the audio is on | audio mode off |
+
+The requests were traced on a QY7221NL. The answers are synthetic: they were
+found by injecting frames and reading the guest's debug log, not captured from
+an audio unit. With them the guest switches the source and opens its screens;
+there is no tuner, disc or sound behind them. The QY7 machine sets
+`cenet-source-select` on the micom for this; QY8 does not use it.
+
 ## Front-panel keys
 
 QEMU key-down and key-up events become command `0x34` frames. The high bit in
@@ -248,8 +266,10 @@ inference from the panel photo.
 MENU, MAP/VOICE, STATUS and Zero Emission also arrive over the vehicle CAN
 bus as MCAN `PUSH_SW` frames; see
 [Verified MCAN PUSH_SW routes](#verified-mcan-push_sw-routes). Codes for
-TUNE/SEEK/CH, FM-AM, XM, CD-AUX, VOL+/VOL−, CAMERA, and OPEN/TILT have
+TUNE/SEEK/CH, XM, VOL+/VOL−, CAMERA, and OPEN/TILT have
 not been established. Do not infer codes for them from their labels.
+RADIO, CD and AUX are MCAN codes too; whether this bezel has them as separate
+buttons is not known.
 
 Send a key through QMP in headless mode:
 
@@ -357,7 +377,7 @@ model, not a hardware specification.
 
 These rows record guest-visible mappings from read-only QY7 captures. They do
 not claim physical names for rows without a visible result. QY7 host keyboard
-aliases send the five proven controls through MCAN (`PUSH_SW` for panel navigation keys,
+aliases send these controls through MCAN (`PUSH_SW` for panel navigation keys,
 and `AUDIO_ONOFF` function `0x20` for `POWER`); `D` and `B` use the display-micom frames above.
 `M` is MAP on both series: on QY7 it sends the MCAN MAP/VOICE key, because
 panel code `0x01` is day/night, not MAP.
@@ -368,6 +388,9 @@ panel code `0x01` is day/night, not MAP.
 | MENU | `0x44` | `0x1C` | Opens `MENY` from the map | MCAN `PUSH_SW` |
 | STATUS | `0x31` | `0x1A` | Opens `Status / Lyd av / Ingen rute` | MCAN `PUSH_SW` |
 | ZERO EMISSION | `0x4C` | `0x1F` | Opens the Zero Emission menu from the map | MCAN `PUSH_SW` |
+| RADIO | `0x23` | not read | Selects the radio; pressed again, opens `FM` | MCAN `PUSH_SW` |
+| CD | `0x48` | not read | Selects the disc; pressed again, opens `DISC` | MCAN `PUSH_SW` |
+| AUX | `0x2C` | not read | Selects AUX; pressed again, opens `AUX` | MCAN `PUSH_SW` |
 | POWER | `0xF0` | `0x05` | Toggles media on/off (`AudioSourceSelect`, audio bar overlay) | MCAN `AUDIO_ONOFF` (`20 0d`) |
 
 | Host key | Hard key | Panel control |
@@ -377,6 +400,9 @@ panel code `0x01` is day/night, not MAP.
 | `T` | `0x31` | STATUS |
 | `Z` | `0x4C` | ZERO EMISSION |
 | `O` | `0xF0` | POWER |
+| `R` | `0x23` | RADIO |
+| `I` | `0x48` | CD |
+| `X` | `0x2C` | AUX |
 
 Service menu: on the map, `M M M O O M` (MAP three times, POWER twice, MAP)
 opens the system diagnostic menu (self diagnosis, confirmation/adjustment),
@@ -387,6 +413,11 @@ for STATUS and ZERO EMISSION (see the QY8 reference). On QY7 the first host key
 starts the observed F-frame refresh and sends the observed `E0`/type-2 setup
 before the press/release pair. Later pairs advance the three-bit message number
 so both frames pass the session duplicate filter.
+
+A key pressed in the first 0.3 s of guest time, before the unit's first poll on
+`0x601`, breaks the MCAN keys until the next boot. The setup frame is lost and
+the unit's config get `03 00 00 21` is not answered, as on G214 before its fix.
+A key at 0.9 s was fine. The model does not handle this yet.
 
 Other tested codes remain unnamed unless a visible result matched a control
 on the panel photo. `0x12` and `0x47` remove a route overlay in the tested

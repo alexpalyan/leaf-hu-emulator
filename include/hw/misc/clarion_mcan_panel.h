@@ -19,6 +19,7 @@ typedef struct ClarionMcanPanelProfile {
     uint8_t heartbeat[8];       /* panel's F frame */
     uint8_t poll[4];            /* head unit's F frame the panel answers */
     bool refresh;               /* F frame every 140 ms on its own */
+    bool answer_config;         /* answer the head unit's config get */
 } ClarionMcanPanelProfile;
 
 /* QY7221NL: 0x681, free-running F frame f0 00 00 01. */

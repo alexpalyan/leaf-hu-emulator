@@ -623,6 +623,9 @@ picks the column (`row` for EUR and USA units, the default).
 | `B` | brightness (QY7 only) | — | — |
 | `T` | STATUS | MCAN `0x31` | MCAN `0x31` |
 | `Z` | ZERO EMISSION | MCAN `0x4c` | MCAN `0x4c` |
+| `R` | RADIO (G214 and QY7) | MCAN `0x23` | MCAN `0x23` |
+| `I` | CD, as in dIsc (G214 and QY7) | MCAN `0x48` | MCAN `0x48` |
+| `X` | AUX (G214 and QY7) | MCAN `0x2c` | MCAN `0x2c` |
 
 STATUS and ZERO EMISSION have no panel code: they come from the MCAN switch
 panel (`hw/misc/clarion_mcan_panel.c`, shared with QY7) through the CAN model.
@@ -633,6 +636,30 @@ it, the panel answers each poll with `f0 23 0a 02 00 00 00 00` on `0x681` /
 on the first key, then the press/release pair `04 <seq> 40 0d <code|80>`,
 `04 <seq> 40 0d <code>`. Other frames the head unit sends to the panel are
 logged with `-d guest_errors`.
+
+A key pressed while a G214 unit is still booting is lost. The unit then asks
+for the setup with `03 00 00 21` once it can take it, and the panel answers
+with `e0 00` and the setup, 20 ms apart. Without that answer the unit ignored
+every MCAN key for the rest of the boot. The panel does not do this on G218
+or QY7.
+
+G214 units ack the panel codes for MAP and MENU and do nothing with them. On
+those boards the machine sets `mcan-map-menu=on` on the panel micom, so `M`
+(`0x0c`) and `N` (`0x44`) go through the MCAN switch panel with their
+470-2754-05 codes, like STATUS and ZERO EMISSION. Every other key, `F1`..`F9`
+included, sends the same panel frame as on G218, so `F1` and `F4` do not open
+MENU or the map there. On a QY8202NA, `C` and `F5` (`0x01`) work as the
+day/night button.
+
+G214 boards and QY7 also get `mcan-source-keys=on`, which enables `R`, `I` and `X`.
+Other boards ignore those keys. On a QY8202NA `R` steps through FM, DAB and AM,
+`I` opens DISC ("Disc read error" with no disc) and `X` steps through Bluetooth
+Audio and AUX.
+
+The QY86 front (2018+ Leaf) has MENU, MAP, day/night, AUDIO, CAMERA, SEEK,
+BACK and the two knobs, all on the panel micom. It has no STATUS or ZERO
+EMISSION button: on a QY8602NB `T` and `Z` send their MCAN codes and nothing
+happens.
 
 Keys can also be injected over QMP: `qom-set` on `/machine/panel-micom` with
 `key="CODE[,HOLD_MS]"` (hex matrix code, default hold 150 ms) or a raw frame

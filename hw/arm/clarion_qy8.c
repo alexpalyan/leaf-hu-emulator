@@ -2764,6 +2764,12 @@ static void qy8_init(MachineState *machine)
                                   OBJECT(s->dispmicom));
         /* STATUS and ZERO EMISSION go to the MCAN switch panel below */
         qdev_prop_set_bit(s->dispmicom, "can-key-input", true);
+        /* G214 ignores the MAP and MENU panel codes: use the MCAN keys */
+        if (s->board_properties &&
+            !strcmp(s->board_properties->name, "g214")) {
+            qdev_prop_set_bit(s->dispmicom, "mcan-map-menu", true);
+            qdev_prop_set_bit(s->dispmicom, "mcan-source-keys", true);
+        }
         qdev_realize_and_unref(s->dispmicom, NULL, &error_fatal);
     }
 

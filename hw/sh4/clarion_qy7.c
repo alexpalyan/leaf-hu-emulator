@@ -1325,6 +1325,7 @@ static void qy7_init(MachineState *machine)
                             qmachine->micom_generic_reply_subcode);
         qdev_prop_set_bit(micom, "cenet-audio-off",
                           qmachine->micom_audio_off);
+        qdev_prop_set_bit(micom, "cenet-source-select", true);
         qdev_prop_set_bit(micom, "cenet-antitheft-release",
                           qmachine->micom_antitheft_release);
         qdev_realize_and_unref(micom, NULL, &error_fatal);
@@ -1342,6 +1343,7 @@ static void qy7_init(MachineState *machine)
     qdev_prop_set_string(dispmicom, "chip", "470-2754-05");
     qdev_prop_set_bit(dispmicom, "touch-input", true);
     qdev_prop_set_bit(dispmicom, "can-key-input", true);
+    qdev_prop_set_bit(dispmicom, "mcan-source-keys", true);
     object_property_add_child(qdev_get_machine(), "qy7-dispmicom",
                               OBJECT(dispmicom));
     qdev_realize_and_unref(dispmicom, NULL, &error_fatal);
