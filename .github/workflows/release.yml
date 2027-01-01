@@ -172,6 +172,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          # only the packages: build-push-action also uploads a *.dockerbuild
+          pattern: '*-package'
           merge-multiple: true
       - name: Publish
         env:
