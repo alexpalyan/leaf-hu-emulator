@@ -24,7 +24,8 @@ qy8r_sw_dep = declare_dependency(
 
 qy8r_sources = ['qy8r.c', 'qy8r_sw_api.c', 'qy8r_sw_raster.c']
 qy8r_links = [qy8r_usp, qy8r_usp_cpu]
-qy8r_dependencies = []
+# floorf/fminf in the software rasteriser; libm is separate on Linux
+qy8r_dependencies = [cc.find_library('m', required: false)]
 qy8r_arguments = []
 
 if egl_dep.found() and gles_dep.found()
