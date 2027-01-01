@@ -15,6 +15,10 @@
  * `f0 23 0a 02 00 00 00 00` on 0x681 / 0x683. Once the first key started
  * the panel, each poll is answered instead of a free-running F frame.
  *
+ * A key pressed while a G214 head unit is still booting starts the panel
+ * before the unit can take the setup frame. Once it can, it asks with config
+ * get `00 21` and ignores all keys unless the setup answers that.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
@@ -38,6 +42,7 @@ const ClarionMcanPanelProfile clarion_mcan_panel_qy8_g214 = {
     .panel_id = 0x681,
     .heartbeat = { 0xf0, 0x23, 0x0a, 0x02, 0x00, 0x00, 0x00, 0x00 },
     .poll = { 0xf0, 0x23, 0x0a, 0x01 },
+    .answer_config = true,
 };
 
 const ClarionMcanPanelProfile clarion_mcan_panel_qy8_g218 = {
@@ -55,7 +60,9 @@ struct ClarionMcanPanel {
     QEMUTimer *refresh;
     QEMUTimer *key_timer;
     QEMUTimer *poll_timer;
+    QEMUTimer *config_timer;
     bool started;
+    bool config_acked;
     uint8_t sequence;
     uint8_t key_code;
     unsigned key_stage;
@@ -170,6 +177,25 @@ void clarion_mcan_panel_key(void *panel, uint8_t code, bool down)
     mcan_arm(m->key_timer, delay_ms);
 }
 
+/* the ack and the setup, 20 ms apart as on the first key */
+static void mcan_config_reply(void *opaque)
+{
+    ClarionMcanPanel *m = opaque;
+    static const uint8_t ack[8] = { 0xe0 };
+    /* message number 0 always passes the duplicate filter */
+    static const uint8_t state[8] = { 0x03, 0x00, 0x00, 0x2c };
+
+    if (!m->config_acked) {
+        mcan_send(m, ack);
+        m->config_acked = true;
+        mcan_arm(m->config_timer, 20);
+        return;
+    }
+    mcan_send(m, state);
+    qemu_log_mask(LOG_GUEST_ERROR, "%s: MCAN setup sent on request\n",
+                  m->p->name);
+}
+
 static void mcan_poll_reply(void *opaque)
 {
     ClarionMcanPanel *m = opaque;
@@ -192,6 +218,13 @@ void clarion_mcan_panel_hu_frame(ClarionMcanPanel *m, uint16_t id,
         }
         return;
     }
+    /* in stage 3 the panel's own ack and setup are still to come */
+    if (m->p->answer_config && m->started && m->key_stage != 3 && len >= 4 &&
+        !memcmp(data, "\x03\x00\x00\x21", 4)) {
+        m->config_acked = false;
+        mcan_arm(m->config_timer, 20);
+        return;
+    }
     /* anything else the head unit says to the panel, for working it out */
     qemu_log_mask(LOG_GUEST_ERROR, "%s: MCAN head unit -> panel %03x:"
                   " %02x %02x %02x %02x %02x %02x %02x %02x\n", m->p->name, id,
@@ -212,5 +245,6 @@ ClarionMcanPanel *clarion_mcan_panel_new(const ClarionMcanPanelProfile *p,
     m->refresh = timer_new_ns(QEMU_CLOCK_VIRTUAL, mcan_refresh, m);
     m->key_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mcan_key_timer, m);
     m->poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mcan_poll_reply, m);
+    m->config_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mcan_config_reply, m);
     return m;
 }

@@ -637,6 +637,11 @@ on the first key, then the press/release pair `04 <seq> 40 0d <code|80>`,
 `04 <seq> 40 0d <code>`. Other frames the head unit sends to the panel are
 logged with `-d guest_errors`.
 
+A key pressed while a G214 unit is still booting is lost. The unit then asks
+for the setup with `03 00 00 21` once it can take it, and the panel answers
+with `e0 00` and the setup, 20 ms apart. Without that answer the unit ignored
+every MCAN key for the rest of the boot. G218 and QY7 do not do this.
+
 G214 units ack the panel codes for MAP and MENU and do nothing with them. On
 those boards the machine sets `mcan-map-menu=on` on the panel micom, so `M`
 (`0x0c`) and `N` (`0x44`) go through the MCAN switch panel with their
