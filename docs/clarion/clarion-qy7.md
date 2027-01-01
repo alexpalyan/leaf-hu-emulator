@@ -414,6 +414,11 @@ starts the observed F-frame refresh and sends the observed `E0`/type-2 setup
 before the press/release pair. Later pairs advance the three-bit message number
 so both frames pass the session duplicate filter.
 
+A key pressed in the first 0.3 s of guest time, before the unit's first poll on
+`0x601`, breaks the MCAN keys until the next boot. The setup frame is lost and
+the unit's config get `03 00 00 21` is not answered, as on G214 before its fix.
+A key at 0.9 s was fine. The model does not handle this yet.
+
 Other tested codes remain unnamed unless a visible result matched a control
 on the panel photo. `0x12` and `0x47` remove a route overlay in the tested
 state, but that does not identify a physical control. The Clarif30 evidence

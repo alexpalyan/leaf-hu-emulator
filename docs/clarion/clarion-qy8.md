@@ -640,7 +640,8 @@ logged with `-d guest_errors`.
 A key pressed while a G214 unit is still booting is lost. The unit then asks
 for the setup with `03 00 00 21` once it can take it, and the panel answers
 with `e0 00` and the setup, 20 ms apart. Without that answer the unit ignored
-every MCAN key for the rest of the boot. G218 and QY7 do not do this.
+every MCAN key for the rest of the boot. The panel does not do this on G218
+or QY7.
 
 G214 units ack the panel codes for MAP and MENU and do nothing with them. On
 those boards the machine sets `mcan-map-menu=on` on the panel micom, so `M`
