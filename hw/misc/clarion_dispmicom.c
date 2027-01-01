@@ -220,6 +220,7 @@ struct ClarionDispMicomState {
     bool touch_dirty;
     bool can_key_input;
     bool mcan_map_menu;         /* MAP and MENU are MCAN keys on row/jpn */
+    bool mcan_source_keys;      /* RADIO, CD and AUX host keys */
     QemuInputHandlerState *key_input_handler;
     uint32_t key_down_mask;
     ClarionDispMicomCanKey can_key;
@@ -653,6 +654,7 @@ typedef struct DispKeyMap {
     bool via_mcan;              /* via machine MCAN when can-key-input=on */
     int row;
     int jpn;
+    bool source;                /* needs mcan-source-keys=on */
 } DispKeyMap;
 
 static const DispKeyMap disp_key_map[] = {
@@ -680,6 +682,10 @@ static const DispKeyMap disp_key_map[] = {
     { KEY_F7,          NO_CODE, false, 0x31,    0x00 },     /* SEEK back */
     { KEY_F8,          NO_CODE, false, 0x32,    0x20 },     /* SEEK forward */
     { KEY_F9,          NO_CODE, false, 0x21,    0x10 },     /* TUNE press */
+    /* I as in dIsc, X as in auX */
+    { KEY_R,           0x23,    true,  NO_CODE, NO_CODE, true },  /* RADIO */
+    { KEY_I,           0x48,    true,  NO_CODE, NO_CODE, true },  /* CD */
+    { KEY_X,           0x2c,    true,  NO_CODE, NO_CODE, true },  /* AUX */
 };
 
 /*
@@ -722,7 +728,7 @@ static bool disp_knob_key(ClarionDispMicomState *s, QemuInputEvent *evt)
  * only those without a panel code are (STATUS, ZERO EMISSION). Panel frames go
  * through disp_queue, which applies the chip profile's ACK policy.
  * mcan-map-menu=on sends M and N that way too: QY8 G214 ignores their panel
- * codes.
+ * codes. mcan-source-keys=on enables R, I and X, shown to work on G214 only.
  */
 static void disp_key_event(DeviceState *dev, QemuConsole *src,
                            QemuInputEvent *evt)
@@ -736,6 +742,9 @@ static void disp_key_event(DeviceState *dev, QemuConsole *src,
     int code;
 
     (void)src;
+    /* one key_down_mask bit per table row */
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(disp_key_map) > 32);
+
     if (evt->type != INPUT_EVENT_KIND_KEY) {
         return;
     }
@@ -748,7 +757,7 @@ static void disp_key_event(DeviceState *dev, QemuConsole *src,
             break;
         }
     }
-    if (!k) {
+    if (!k || (k->source && !s->mcan_source_keys)) {
         return;
     }
     if (s->chip->key_col == DISP_KEYS_470_2754_05) {
@@ -1030,6 +1039,8 @@ static const Property clarion_dispmicom_props[] = {
                      false),
     DEFINE_PROP_BOOL("mcan-map-menu", ClarionDispMicomState, mcan_map_menu,
                      false),
+    DEFINE_PROP_BOOL("mcan-source-keys", ClarionDispMicomState,
+                     mcan_source_keys, false),
 };
 
 static void clarion_dispmicom_class_init(ObjectClass *klass, const void *data)
