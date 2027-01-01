@@ -90,6 +90,8 @@ struct ClarionMicomState {
 
     bool handshake_done;        /* saw 08 0b from the kernel */
     bool cenet_audio_off;
+    bool cenet_source_select;
+    uint8_t cenet_last_la;      /* source that audio on goes back to */
     bool cenet_antitheft_release;
     bool cenet_antitheft_release_sent;
     unsigned handshake_count;
@@ -230,6 +232,50 @@ static const uint8_t cenet_audio_off[] = {
 };
 
 /*
+ * QY7 audio source select (SYNTHETIC). The HU asks the audio unit (0x71) with
+ * 20 71 00 00 00 00 <op> [<arg>]: op 0x1a picks a source (the RADIO, CD and
+ * AUX keys send arg 2, 3 and 5), POWER sends 01 00 for on and 02 for off. The
+ * HU changes nothing until a system information message reports the new mode:
+ * DATA[5] is the source address (LA), DATA[7] an interrupting one, 0xff for
+ * none. The layout and the addresses were found by injecting frames on a
+ * QY7221NL and reading its debug log; no audio unit was captured. A real one
+ * may step AUX on to USB or Bluetooth audio.
+ */
+#define CENET_LA_RADIO      0x07
+#define CENET_LA_DISC       0x0b
+#define CENET_LA_AUX        0x7e
+
+static const uint8_t cenet_request[] = { 0x20, 0x71, 0, 0, 0, 0 };
+
+static bool micom_cenet_audio(ClarionMicomState *s, const uint8_t *op,
+                              unsigned len)
+{
+    uint8_t mode[] = { 0x40, 0, 0x71, 0, 0, 0, 0, 0xff, 0, 0 };
+
+    if (len == 1 && op[0] == 0x02) {
+        micom_queue(s, cenet_audio_off, sizeof(cenet_audio_off));
+        return true;
+    }
+    if (len != 2) {
+        return false;
+    }
+    if (op[0] == 0x01 && op[1] == 0x00) {
+        mode[5] = s->cenet_last_la ? s->cenet_last_la : CENET_LA_RADIO;
+    } else if (op[0] == 0x1a && op[1] == 0x02) {
+        mode[5] = CENET_LA_RADIO;
+    } else if (op[0] == 0x1a && op[1] == 0x03) {
+        mode[5] = CENET_LA_DISC;
+    } else if (op[0] == 0x1a && op[1] == 0x05) {
+        mode[5] = CENET_LA_AUX;
+    } else {
+        return false;
+    }
+    s->cenet_last_la = mode[5];
+    micom_queue(s, mode, sizeof(mode));
+    return true;
+}
+
+/*
  * QY7 antitheft release (SYNTHETIC). Two CeNet frames, in this order; both
  * are decoded by anwdrv.dll (the NOR build, runtime base 0x03E00000):
  *
@@ -339,6 +385,11 @@ static void micom_frame(ClarionMicomState *s)
                !memcmp(data, cmd_60_3f, sizeof(cmd_60_3f))) {
         action = "reply-10-3f";
         micom_queue(s, rsp_10_3f, sizeof(rsp_10_3f));
+    } else if (s->cenet_source_select && len > sizeof(cenet_request) &&
+               !memcmp(data, cenet_request, sizeof(cenet_request)) &&
+               micom_cenet_audio(s, data + sizeof(cenet_request),
+                                 len - sizeof(cenet_request))) {
+        action = "ack-only+cenet-source";
     } else if (s->generic_reply && len >= sizeof(cmd_gpio) + 2 &&
                !memcmp(data, cmd_gpio, sizeof(cmd_gpio))) {
         action = "gpio";
@@ -489,6 +540,7 @@ static void clarion_micom_reset_hold(Object *obj, ResetType type)
     s->bcc = 0;
     s->handshake_done = false;
     s->handshake_count = 0;
+    s->cenet_last_la = 0;
     s->cenet_antitheft_release_sent = false;
 }
 
@@ -507,6 +559,8 @@ static const Property clarion_micom_props[] = {
                       generic_reply_subcode, 0),
     DEFINE_PROP_BOOL("cenet-audio-off", ClarionMicomState,
                      cenet_audio_off, false),
+    DEFINE_PROP_BOOL("cenet-source-select", ClarionMicomState,
+                     cenet_source_select, false),
     DEFINE_PROP_BOOL("cenet-antitheft-release", ClarionMicomState,
                      cenet_antitheft_release, false),
     DEFINE_PROP_BOOL("dsp-init", ClarionMicomState, dsp_init, true),

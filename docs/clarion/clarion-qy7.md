@@ -219,6 +219,24 @@ street names from text-to-speech ("Left turn at the end of the road onto
 East Chestnut Street"). With the user settings that NAND dump carried, the
 same card played only the chime before each prompt.
 
+## Audio sources
+
+The unit asks its audio unit for a source through the board micom:
+
+| Request | Sent for | Answer |
+|---|---|---|
+| `20 71 00 00 00 00 1a 02` | RADIO | `40 00 71 00 00 07 00 ff 00 00` |
+| `20 71 00 00 00 00 1a 03` | CD | the same with `0b` in place of `07` |
+| `20 71 00 00 00 00 1a 05` | AUX | the same with `7e` |
+| `20 71 00 00 00 00 01 00` | POWER while the audio is off | the last source, radio at first |
+| `20 71 00 00 00 00 02` | POWER while the audio is on | audio mode off |
+
+The requests were traced on a QY7221NL. The answers are synthetic: they were
+found by injecting frames and reading the guest's debug log, not captured from
+an audio unit. With them the guest switches the source and opens its screens;
+there is no tuner, disc or sound behind them. The QY7 machine sets
+`cenet-source-select` on the micom for this; QY8 does not use it.
+
 ## Front-panel keys
 
 QEMU key-down and key-up events become command `0x34` frames. The high bit in

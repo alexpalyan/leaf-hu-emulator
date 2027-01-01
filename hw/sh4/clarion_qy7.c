@@ -1325,6 +1325,7 @@ static void qy7_init(MachineState *machine)
                             qmachine->micom_generic_reply_subcode);
         qdev_prop_set_bit(micom, "cenet-audio-off",
                           qmachine->micom_audio_off);
+        qdev_prop_set_bit(micom, "cenet-source-select", true);
         qdev_prop_set_bit(micom, "cenet-antitheft-release",
                           qmachine->micom_antitheft_release);
         qdev_realize_and_unref(micom, NULL, &error_fatal);
