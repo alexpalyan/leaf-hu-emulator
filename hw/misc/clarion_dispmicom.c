@@ -728,7 +728,7 @@ static bool disp_knob_key(ClarionDispMicomState *s, QemuInputEvent *evt)
  * only those without a panel code are (STATUS, ZERO EMISSION). Panel frames go
  * through disp_queue, which applies the chip profile's ACK policy.
  * mcan-map-menu=on sends M and N that way too: QY8 G214 ignores their panel
- * codes. mcan-source-keys=on enables R, I and X, shown to work on G214 only.
+ * codes. mcan-source-keys=on enables R, I and X, shown to work on G214 and QY7.
  */
 static void disp_key_event(DeviceState *dev, QemuConsole *src,
                            QemuInputEvent *evt)

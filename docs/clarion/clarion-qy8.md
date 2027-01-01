@@ -623,9 +623,9 @@ picks the column (`row` for EUR and USA units, the default).
 | `B` | brightness (QY7 only) | — | — |
 | `T` | STATUS | MCAN `0x31` | MCAN `0x31` |
 | `Z` | ZERO EMISSION | MCAN `0x4c` | MCAN `0x4c` |
-| `R` | RADIO (G214 only) | MCAN `0x23` | MCAN `0x23` |
-| `I` | CD, as in dIsc (G214 only) | MCAN `0x48` | MCAN `0x48` |
-| `X` | AUX (G214 only) | MCAN `0x2c` | MCAN `0x2c` |
+| `R` | RADIO (G214 and QY7) | MCAN `0x23` | MCAN `0x23` |
+| `I` | CD, as in dIsc (G214 and QY7) | MCAN `0x48` | MCAN `0x48` |
+| `X` | AUX (G214 and QY7) | MCAN `0x2c` | MCAN `0x2c` |
 
 STATUS and ZERO EMISSION have no panel code: they come from the MCAN switch
 panel (`hw/misc/clarion_mcan_panel.c`, shared with QY7) through the CAN model.
@@ -650,7 +650,7 @@ included, sends the same panel frame as on G218, so `F1` and `F4` do not open
 MENU or the map there. On a QY8202NA, `C` and `F5` (`0x01`) work as the
 day/night button.
 
-G214 boards also get `mcan-source-keys=on`, which enables `R`, `I` and `X`.
+G214 boards and QY7 also get `mcan-source-keys=on`, which enables `R`, `I` and `X`.
 Other boards ignore those keys. On a QY8202NA `R` steps through FM, DAB and AM,
 `I` opens DISC ("Disc read error" with no disc) and `X` steps through Bluetooth
 Audio and AUX.

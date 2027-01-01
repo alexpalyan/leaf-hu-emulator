@@ -266,8 +266,10 @@ inference from the panel photo.
 MENU, MAP/VOICE, STATUS and Zero Emission also arrive over the vehicle CAN
 bus as MCAN `PUSH_SW` frames; see
 [Verified MCAN PUSH_SW routes](#verified-mcan-push_sw-routes). Codes for
-TUNE/SEEK/CH, FM-AM, XM, CD-AUX, VOL+/VOL−, CAMERA, and OPEN/TILT have
+TUNE/SEEK/CH, XM, VOL+/VOL−, CAMERA, and OPEN/TILT have
 not been established. Do not infer codes for them from their labels.
+RADIO, CD and AUX are MCAN codes too; whether this bezel has them as separate
+buttons is not known.
 
 Send a key through QMP in headless mode:
 
@@ -375,7 +377,7 @@ model, not a hardware specification.
 
 These rows record guest-visible mappings from read-only QY7 captures. They do
 not claim physical names for rows without a visible result. QY7 host keyboard
-aliases send the five proven controls through MCAN (`PUSH_SW` for panel navigation keys,
+aliases send these controls through MCAN (`PUSH_SW` for panel navigation keys,
 and `AUDIO_ONOFF` function `0x20` for `POWER`); `D` and `B` use the display-micom frames above.
 `M` is MAP on both series: on QY7 it sends the MCAN MAP/VOICE key, because
 panel code `0x01` is day/night, not MAP.
@@ -386,6 +388,9 @@ panel code `0x01` is day/night, not MAP.
 | MENU | `0x44` | `0x1C` | Opens `MENY` from the map | MCAN `PUSH_SW` |
 | STATUS | `0x31` | `0x1A` | Opens `Status / Lyd av / Ingen rute` | MCAN `PUSH_SW` |
 | ZERO EMISSION | `0x4C` | `0x1F` | Opens the Zero Emission menu from the map | MCAN `PUSH_SW` |
+| RADIO | `0x23` | not read | Selects the radio; pressed again, opens `FM` | MCAN `PUSH_SW` |
+| CD | `0x48` | not read | Selects the disc; pressed again, opens `DISC` | MCAN `PUSH_SW` |
+| AUX | `0x2C` | not read | Selects AUX; pressed again, opens `AUX` | MCAN `PUSH_SW` |
 | POWER | `0xF0` | `0x05` | Toggles media on/off (`AudioSourceSelect`, audio bar overlay) | MCAN `AUDIO_ONOFF` (`20 0d`) |
 
 | Host key | Hard key | Panel control |
@@ -395,6 +400,9 @@ panel code `0x01` is day/night, not MAP.
 | `T` | `0x31` | STATUS |
 | `Z` | `0x4C` | ZERO EMISSION |
 | `O` | `0xF0` | POWER |
+| `R` | `0x23` | RADIO |
+| `I` | `0x48` | CD |
+| `X` | `0x2C` | AUX |
 
 Service menu: on the map, `M M M O O M` (MAP three times, POWER twice, MAP)
 opens the system diagnostic menu (self diagnosis, confirmation/adjustment),
