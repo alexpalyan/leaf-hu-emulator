@@ -55,7 +55,6 @@ typedef struct {
     GLuint fbo, tex;
     int w, h, is_float;
 } qy8r_target;
-#define QY8R_GL_MAX_GUEST_TEXTURES 256
 typedef struct {
     unsigned key;
     GLuint tex;
@@ -68,7 +67,9 @@ typedef struct {
     GLuint vao;
     GLuint *textures;
     GLint max_texture_units;
-    qy8r_guest_texture guest_textures[QY8R_GL_MAX_GUEST_TEXTURES];
+    /* Grows on demand: a route screen keeps more than 256 textures live. */
+    qy8r_guest_texture *guest_textures;
+    size_t n_guest_textures;
     GLuint buffers[16];
     int n_buffers;
     char error[512];
@@ -208,7 +209,7 @@ void qy8r_close(void *p)
                 }
             }
         }
-        for (size_t i = 0; i < QY8R_GL_MAX_GUEST_TEXTURES; i++) {
+        for (size_t i = 0; i < c->n_guest_textures; i++) {
             if (c->guest_textures[i].live && c->guest_textures[i].tex) {
                 glDeleteTextures(1, &c->guest_textures[i].tex);
             }
@@ -225,6 +226,7 @@ void qy8r_close(void *p)
     eglDestroySurface(c->dpy, c->surface);
     eglTerminate(c->dpy);
     free(c->textures);
+    free(c->guest_textures);
     free(c);
 }
 int qy8r_get_info(void *p, char *b, size_t n)
@@ -671,7 +673,7 @@ static qy8r_guest_texture *guest_texture(qy8r_context *c, unsigned key,
     if (!c || !key) {
         return NULL;
     }
-    for (size_t i = 0; i < QY8R_GL_MAX_GUEST_TEXTURES; i++) {
+    for (size_t i = 0; i < c->n_guest_textures; i++) {
         qy8r_guest_texture *t = &c->guest_textures[i];
         if (t->live && t->key == key) {
             return t;
@@ -680,8 +682,26 @@ static qy8r_guest_texture *guest_texture(qy8r_context *c, unsigned key,
             free_slot = t;
         }
     }
-    if (!create || !free_slot) {
+    if (!create) {
         return NULL;
+    }
+    if (!free_slot) {
+        size_t n = c->n_guest_textures ? c->n_guest_textures * 2 : 64;
+        qy8r_guest_texture *grown =
+            n > SIZE_MAX / sizeof(*grown)
+                ? NULL
+                : realloc(c->guest_textures, n * sizeof(*grown));
+        if (!grown) {
+            snprintf(c->error, sizeof c->error,
+                     "guest texture table: out of memory at %zu entries",
+                     c->n_guest_textures);
+            return NULL;
+        }
+        memset(grown + c->n_guest_textures, 0,
+               (n - c->n_guest_textures) * sizeof(*grown));
+        free_slot = grown + c->n_guest_textures;
+        c->guest_textures = grown;
+        c->n_guest_textures = n;
     }
     free_slot->key = key;
     free_slot->live = 1;
